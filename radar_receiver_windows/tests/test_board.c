@@ -7,19 +7,31 @@
  *   4) the control thread with the simulated board: check at the start, a phase code, a mode
  *      change (new receiver configuration), memory of a mode, export / import, reset, and a
  *      board that does not answer; grouped auxiliary STC/gain with per-register feedback
+ *   5) TVR over TCP: raw stream framing, reconnects and the control thread
  * Prints PASS or FAIL and returns 0 on success.
  */
 #if defined(_WIN32)
 #  ifndef _CRT_SECURE_NO_WARNINGS
 #    define _CRT_SECURE_NO_WARNINGS
 #  endif
+#  include <winsock2.h>
 #  include <windows.h>
+typedef SOCKET TestSocket;
+#  define BAD_SOCKET INVALID_SOCKET
+#  define close_socket closesocket
 static void sleep_ms(int ms) { Sleep((DWORD)ms); }
 #else
 #  ifndef _POSIX_C_SOURCE
 #    define _POSIX_C_SOURCE 200809L
 #  endif
+#  include <arpa/inet.h>
+#  include <sys/select.h>
+#  include <sys/socket.h>
 #  include <time.h>
+#  include <unistd.h>
+typedef int TestSocket;
+#  define BAD_SOCKET (-1)
+#  define close_socket close
 static void sleep_ms(int ms)
 {
     struct timespec ts = { ms / 1000, (long)(ms % 1000) * 1000000L };
@@ -44,7 +56,7 @@ static int g_failures = 0;
     } while (0)
 
 /* Observe the control thread's exchanges and inject a fault at a specific
- * register. Successful requests still run through the UDP client and board.
+ * register. Successful requests still run through the network client and board.
  * The test sets and reads this trace only while the control thread is idle. */
 static int g_writes[256], g_reads[256], g_commands, g_sequence[12];
 static int g_timeoutAddr = -1, g_heldAddr = -1;
@@ -68,6 +80,114 @@ static int test_exchange(BoardLink *link, int write, int address, int value,
 
 static BoardSim *g_sim;
 static int g_simOn = 1;
+
+/* Speak TCP directly, independently of BoardLink. The open simulator also
+ * keeps Winsock initialized on Windows. */
+static TestSocket tcp_connect(int port)
+{
+    TestSocket sock = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+    if (sock == BAD_SOCKET) return BAD_SOCKET;
+    struct sockaddr_in addr;
+    memset(&addr, 0, sizeof addr);
+    addr.sin_family = AF_INET;
+    addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    addr.sin_port = htons((uint16_t)port);
+    if (connect(sock, (const struct sockaddr *)&addr, sizeof addr) != 0) {
+        close_socket(sock);
+        return BAD_SOCKET;
+    }
+    return sock;
+}
+
+/* Poll the simulator on this same thread. Neither send nor recv is
+ * guaranteed to transfer a whole frame. An empty expectation checks silence. */
+static int tcp_exchange(TestSocket sock, const char *data, int len, const char *expected, uint32_t *written)
+{
+    while (len > 0) {
+#ifdef MSG_NOSIGNAL
+        const int n = (int)send(sock, data, len, MSG_NOSIGNAL);
+#else
+        const int n = (int)send(sock, data, len, 0);
+#endif
+        if (n <= 0) return 0;
+        data += n;
+        len -= n;
+    }
+    char reply[2 * 44 + 1];  /* include room for a stray trailing newline or NUL */
+    const int want = (int)strlen(expected);
+    int got = 0;
+    const double deadline = now_seconds() + (want ? 2.0 : 0.05);
+    do {
+        board_sim_poll(g_sim, 2, written);
+        fd_set readSet;
+        FD_ZERO(&readSet);
+        FD_SET(sock, &readSet);
+        struct timeval tv = {0, 0};
+#ifdef _WIN32
+        const int ready = select(0, &readSet, NULL, NULL, &tv);
+#else
+        const int ready = select(sock + 1, &readSet, NULL, NULL, &tv);
+#endif
+        if (ready < 0) return 0;
+        if (!ready) continue;
+        const int n = (int)recv(sock, reply + got, (int)sizeof reply - got, 0);
+        if (n <= 0) return 0;
+        got += n;
+        if (got > want || memcmp(reply, expected, (size_t)got) != 0) return 0;
+        if (got == want) return 1;
+    } while (now_seconds() < deadline);
+    return want == 0;
+}
+
+static void check_tcp_stream(int port)
+{
+    TestSocket sock = tcp_connect(port);
+    CHECK(sock != BAD_SOCKET);
+    if (sock == BAD_SOCKET) return;
+    uint32_t written[8] = {0};
+    /* A 15-byte prefix ending in one hex digit must not be executed. */
+    CHECK(tcp_exchange(sock, "CNTL W 0x02 0x1", 15, "", written));
+    CHECK(written[0] == 0 && board_sim_register(g_sim, 2) == 20);
+    /* A second connection can read while the first command is incomplete. */
+    TestSocket other = tcp_connect(port);
+    CHECK(other != BAD_SOCKET);
+    if (other != BAD_SOCKET) {
+        CHECK(tcp_exchange(other, "CNTL R 0x02 0x00", 16,
+                           "CNTL R 0x02 0x00 Returned Value = 0x00000014", written));
+        close_socket(other);
+    }
+    CHECK(tcp_exchange(sock, "C", 1, "CNTL W 0x02 0x1C Returned Value = 0x00000000", written));
+    CHECK(written[0] == (1u << 2) && board_sim_register(g_sim, 2) == 28);
+    /* Multiple bare requests in one write give consecutive 44-byte replies. */
+    written[0] = 0;
+    CHECK(tcp_exchange(sock, "CNTL R 0x02 0x00CNTL R 0x28 0x00", 32,
+                       "CNTL R 0x02 0x00 Returned Value = 0x0000001C"
+                       "CNTL R 0x28 0x00 Returned Value = 0x00000001", written));
+    /* Malformed, unsupported and out-of-range commands must be ignored.
+     * The next valid read must still work, even with optional separators. */
+    static const char batch[] = "badCNTL X 0x02 0x11CNTL W 0x03 0x01"
+                                "CNTL W 0x02 0x1 CNTL W 0x2  0x01"
+                                "CNTL W 0x02 0x33\r\nCNTL R 0x02 0x00\0CNTL R 0x00 0x00";
+    CHECK(tcp_exchange(sock, batch, (int)sizeof batch - 1,
+                       "CNTL R 0x02 0x00 Returned Value = 0x0000001C"
+                       "CNTL R 0x00 0x00 Returned Value = 0x00000000", written));
+    CHECK(written[0] == 0 && board_sim_register(g_sim, 3) == 0);
+    CHECK(tcp_exchange(sock, "CNTL W 0", 8, "", written));
+    close_socket(sock);
+    board_sim_poll(g_sim, 10, NULL);
+
+    /* Connection-local partial bytes are forgotten, board registers persist.
+     * Restore the default RF for the following control thread test. */
+    sock = tcp_connect(port);
+    CHECK(sock != BAD_SOCKET);
+    if (sock == BAD_SOCKET) return;
+    CHECK(tcp_exchange(sock, "CNTL R 0x02 0x00CNTL W 0x02 0x14", 32,
+                       "CNTL R 0x02 0x00 Returned Value = 0x0000001C"
+                       "CNTL W 0x02 0x14 Returned Value = 0x00000000", written));
+    CHECK(written[0] == (1u << 2) && board_sim_register(g_sim, 2) == 20);
+    close_socket(sock);
+    board_sim_poll(g_sim, 10, NULL);
+}
 
 /* Waits until the control thread is idle (the simulated board answering meanwhile). */
 static void wait_idle(BoardControl *bc, BoardState *st)
@@ -341,20 +461,24 @@ int main(int argc, char **argv)
     board_sim_close(g_sim);
     radar_config_free(&cfg0);
 
-    /* 5) TVR answers the actual sender, only the five specified addresses are used. */
+    /* 5) TVR replies over the same TCP connection and only uses five registers. */
     g_simOn = 1;
     regs[0x02] = 20;
     g_sim = board_sim_open(boardPort, NULL, 0, regs, 0, err, sizeof err);
     CHECK(g_sim != NULL);
     if (!g_sim) return 1;
-    BoardLink *invalidLink = board_link_open("127.0.0.1", boardPort, replyPort, err, sizeof err);
+    BoardLink *invalidLink = board_link_open_tcp("127.0.0.1", boardPort, err, sizeof err);
     CHECK(invalidLink != NULL);
     if (!invalidLink) return 1;
-    CHECK(board_link_exchange(invalidLink, 1, 0x03, 1, 0.01, 0, &r) == 0);
-    CHECK(board_link_exchange(invalidLink, 1, 0x02, 51, 0.01, 0, &r) == 0);
-    CHECK(board_sim_poll(g_sim, 5, NULL) == 2);
-    CHECK(board_sim_register(g_sim, 0x03) == 0 && board_sim_register(g_sim, 0x02) == 20);
+    /* No simulator poll during an exchange: timeout closes that connection.
+     * Ignore the number of frames counted for rejected commands. */
+    CHECK(board_link_exchange(invalidLink, 1, 0x03, 1, 0.05, 0, &r) == 0);
+    board_sim_poll(g_sim, 10, NULL);
+    CHECK(board_link_exchange(invalidLink, 1, 0x02, 51, 0.05, 0, &r) == 0);
     board_link_close(invalidLink);
+    board_sim_poll(g_sim, 10, NULL);
+    CHECK(board_sim_register(g_sim, 0x03) == 0 && board_sim_register(g_sim, 0x02) == 20);
+    check_tcp_stream(boardPort);
     bi.tvr = 1;    /* same override as --format vbdr */
     bi.sendRpm = 1;
     CHECK(!board_mode_info(&bi, 2));

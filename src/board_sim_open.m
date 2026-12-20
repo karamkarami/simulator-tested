@@ -1,35 +1,35 @@
 function b = board_sim_open(cfg, sys, verbose)
-%BOARD_SIM_OPEN  The simulator answers the commands of the receiver like the VBDR board.
-%   b = BOARD_SIM_OPEN(cfg, sys) listens on UDP port cfg.board.port; board_sim_poll.m reads
-%   the commands that arrived, prints them, stores the written values and answers the
-%   sender at the source UDP address and port (board_command.m). The registers start with the
-%   settings of the simulation (board_registers.m). The simulation itself does not change
-%   (rerun it in the new mode). b = [] (with a warning) when the port cannot be opened.
-%   Close with board_sim_close(b).
+%BOARD_SIM_OPEN  Start the simulated TVR control board on cfg.board.port (TCP).
+%   MATLAB and Octave use Java NIO. board_sim_poll serves one connection
+%   at a time without blocking the PRI loop. Writes update the simulated
+%   registers, leaving the generated or recorded radar data unchanged.
+%   Close with board_sim_close(b), including on Ctrl+C or errors.
 if nargin < 3, verbose = true; end
 b = [];
 if ~isfield(cfg, 'board'), return; end
 b.regs = board_registers(cfg, sys);
 b.verbose = verbose;
 b.nCommands = 0;
+b.partial = '';
+b.pending = [];
 try
-    b.obj = udpport('datagram', 'LocalPort', cfg.board.port);              % MATLAB
-    b.kind = 'matlab';
-catch
-    try
-        ch = javaMethod('open', 'java.nio.channels.DatagramChannel');      % Octave: Java, not blocking
-        ch.configureBlocking(false);
-        ch.socket().bind(javaObject('java.net.InetSocketAddress', cfg.board.port));
-        b.obj = ch;
-        b.buf = javaMethod('allocate', 'java.nio.ByteBuffer', 4096);
-        b.kind = 'java';
-    catch err
-        warning('board_sim_open: cannot listen for the board commands on UDP port %d: %s', cfg.board.port, err.message);
-        b = [];
-        return
-    end
+    % onCleanup captures the initial struct by value. Share the current
+    % connection with that copy, including after any reconnects.
+    b.client = javaObject('java.util.concurrent.atomic.AtomicReference');
+    b.buf = javaMethod('allocate', 'java.nio.ByteBuffer', 64*16);
+    b.obj = javaMethod('open', 'java.nio.channels.ServerSocketChannel');
+    b.obj.configureBlocking(false);
+    listener = b.obj.socket();
+    listener.setReuseAddress(true);
+    listener.bind(javaObject('java.net.InetSocketAddress', cfg.board.port));
+    b.port = listener.getLocalPort();
+catch err
+    board_sim_close(b);
+    warning('board_sim_open: cannot listen for TVR commands on TCP port %d: %s', cfg.board.port, err.message);
+    b = [];
+    return
 end
 if verbose
-    fprintf('Board commands: listening on UDP port %d, replying to sender\n', cfg.board.port);
+    fprintf('Board commands: listening on TCP port %d\n', b.port);
 end
 end

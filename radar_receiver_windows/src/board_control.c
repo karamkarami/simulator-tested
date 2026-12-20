@@ -597,7 +597,8 @@ BoardControl *board_control_start(const BoardInfo *bi, int mode, const ModeSetti
     BoardControl *bc = calloc(1, sizeof *bc);
     if (!bc) { snprintf(err, errLen, "out of memory"); return NULL; }
     bc->bi = *bi;
-    bc->link = board_link_open(bi->host, bi->port, bi->replyPort, err, errLen);
+    bc->link = bi->tvr ? board_link_open_tcp(bi->host, bi->port, err, errLen)
+                       : board_link_open(bi->host, bi->port, bi->replyPort, err, errLen);
     if (!bc->link) { free(bc); return NULL; }
     mutex_init(&bc->mu);
     cond_init(&bc->cv);

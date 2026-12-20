@@ -16,8 +16,10 @@
  *     --fidelity         'full' (as radar_generate_ddc) or 'fast': the signal at the DDC rate (targets,
  *                        leakage, jammers, STC and noise, no terrain clutter, no ADC clipping; the gains of the
  *                        ADC and DDC are measured once): much less computation (default cfg.sim.liveFidelity)
- *     --board-port N     board control (default cfg.board.port). TVR replies to the sender.
- *     --board-reply H:P  RDDC only (default cfg.board.pcHost:cfg.board.replyPort); --no-board: off
+ *     --board-port N     control server (default cfg.board.port). TVR uses a persistent TCP
+ *                        connection for commands and replies. RDDC uses UDP.
+ *     --board-reply H:P  RDDC UDP reply destination (default cfg.board.pcHost:cfg.board.replyPort)
+ *     --no-board         disable the control server
  *     --max-pulses N     stop after N PRIs (also those outside the sectors); --duration S: after S
  *                        seconds of simulated time (default: until Ctrl+C)
  *     --speed X          the PRIs go out X times as fast as the real time (default 1; e.g. 0.2 when the

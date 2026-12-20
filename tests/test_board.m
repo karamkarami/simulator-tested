@@ -1,9 +1,8 @@
 function ok = test_board()
-%TEST_BOARD  TVR control register limits, command echo and reply to the UDP sender.
+%TEST_BOARD  TVR control register limits and fixed-width TCP exchanges.
 root = fileparts(fileparts(mfilename('fullpath')));
 addpath(root, fullfile(root, 'src'));
-cfg.board.port = 50125;
-cfg.board.replyPort = 5100;  % client below uses a different source port
+cfg.board.port = 0;    % let the OS choose a free TCP port
 sys.vbdr = struct('mode', 1, 'codeIndex', 3, 'rfIndex', 25, 'prtIndex', 2, 'operationMode', 0);
 regs = board_registers(cfg, sys);
 assert(isequal(regs([1 2 3 6 41]).', [1 3 25 2 0]) && nnz(regs) == 4);
@@ -29,33 +28,94 @@ end
 b = board_sim_open(cfg, sys, false);
 assert(~isempty(b), 'Could not open the simulated TVR board');
 closeBoard = onCleanup(@() board_sim_close(b)); %#ok<NASGU>
-rx = udp_receiver_open(50126, 2);
-tx = struct('obj', rx.obj, 'kind', 'udpport', 'host', '127.0.0.1', 'port', cfg.board.port);
-if strcmp(rx.kind, 'java')
-    tx.kind = 'java';
-    tx.addr = javaMethod('getByName', 'java.net.InetAddress', tx.host);
-end
-closer = onCleanup(@() udp_sender_close(tx)); %#ok<NASGU>
-udp_send_datagram(tx, uint8('CNTL R 0x00 0x00'));
-t0 = tic;
-while b.nCommands == 0 && toc(t0) < 2
-    b = board_sim_poll(b);
-    pause(0.01);
-end
-assert(b.nCommands == 1);
-switch rx.kind
-    case 'java'
-        dp = javaObject('java.net.DatagramPacket', zeros(1, 2048, 'int8'), 2048);
-        rx.obj.receive(dp);
-        data = typecast(int8(dp.getData()), 'uint8');
-        pkt = data(1:dp.getLength());
-    case 'matlab'
-        dg = read(rx.obj, 1, 'uint8');
-        pkt = uint8(dg.Data);
-    otherwise
-        pkt = uint8(read(rx.obj, rx.obj.NumBytesAvailable, 'uint8'));
-end
-assert(strcmp(char(pkt(:).'), 'CNTL R 0x00 0x00 Returned Value = 0x00000001'));
+b = board_sim_poll(b);                           % no connection: must not block
+assert(b.nCommands == 0);
+addr = javaObject('java.net.InetSocketAddress', '127.0.0.1', b.port);
+client = connect_client(addr);
+closeClient = onCleanup(@() client.close());
+cmd = 'CNTL W 0x02 0x1C';
+query = 'CNTL R 0x02 0x00';
+written = [cmd ' Returned Value = 0x00000000'];
+readback = [query ' Returned Value = 0x0000001C'];
+assert(numel(cmd) == 16 && numel(written) == 44);
+
+% Send just the first bytes. The next poll must return while waiting for
+% the rest of the command, with the original register unchanged.
+send_text(client, cmd(1:7));
+b = await_fragment(b, cmd(1:7));
+assert(b.nCommands == 0 && b.regs(3) == 25);
+send_text(client, [cmd(8:end), query, char([13 10 0]), query]);
+b = check_reply(b, client, [written readback readback]);
+assert(b.nCommands == 3 && b.regs(3) == 28);
+
+% Invalid commands get no reply or register update. The reader resyncs
+% even after arbitrary bytes and a malformed command.
+send_text(client, ['bad', char(0), 'CNTL W 0x02 0xFF', 'CNTL W 0x02 0xG0', ...
+                   'CNTL W 0x02 0x1 ', 'CNTL W 0x2  0x01', query]);
+b = check_reply(b, client, readback);
+assert(b.regs(3) == 28);
+
+% A burst bigger than the per-poll budget must be processed in order.
+before = b.nCommands;
+send_text(client, repmat(query, 1, 70));
+b = check_reply(b, client, repmat(readback, 1, 70));
+assert(b.nCommands == before + 70);
+
+% Drop the connection halfway through a write. Neither that prefix nor
+% any replies may carry over to the next client. Registers must persist.
+send_text(client, cmd(1:11));
+b = await_fragment(b, cmd(1:11));
+clear closeClient
+second = connect_client(addr);
+closeSecond = onCleanup(@() second.close()); %#ok<NASGU>
+send_text(second, [' 0x2A', query]);
+b = check_reply(b, second, readback);
+assert(b.regs(3) == 28);
+active = b.client.get();
+assert(active.isOpen());
+clear closeBoard                                  % cleanup captured the initial b
+assert(~active.isOpen() && ~b.obj.isOpen());
+board_sim_close(b);                              % idempotent
 ok = true;
-fprintf('TVR board commands: PASS\n');
+fprintf('TVR board commands over TCP: PASS\n');
+end
+
+function ch = connect_client(addr)
+ch = javaMethod('open', 'java.nio.channels.SocketChannel', addr);
+ch.configureBlocking(false);
+end
+
+function send_text(ch, text)
+buf = javaMethod('wrap', 'java.nio.ByteBuffer', typecast(uint8(text), 'int8'));
+t0 = tic;
+while buf.hasRemaining() && toc(t0) < 3
+    if ch.write(buf) == 0, pause(0.001); end
+end
+assert(~buf.hasRemaining(), 'TCP test client did not send its command');
+end
+
+function b = await_fragment(b, expected)
+t0 = tic;
+while ~strcmp(b.partial, expected) && toc(t0) < 3
+    b = board_sim_poll(b);
+    pause(0.001);
+end
+assert(strcmp(b.partial, expected), 'TCP server did not buffer the command fragment');
+end
+
+function b = check_reply(b, client, expected)
+buf = javaMethod('allocate', 'java.nio.ByteBuffer', numel(expected)+1);
+t0 = tic;
+while buf.position() < numel(expected) && toc(t0) < 3
+    before = b.nCommands;
+    b = board_sim_poll(b);
+    assert(b.nCommands - before <= 64);
+    n = client.read(buf);
+    assert(n >= 0, 'TCP server closed the connection before replying');
+    if n == 0, pause(0.001); end
+end
+bytes = buf.array();
+assert(buf.position() == numel(expected), 'Unexpected length of TCP reply');
+bytes = bytes(1:numel(expected));
+assert(isequal(char(bytes(:).'), expected));
 end

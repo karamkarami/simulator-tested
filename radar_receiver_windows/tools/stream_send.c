@@ -37,8 +37,8 @@
  * --format vbdr: TVR frames on UDP port 7121 (RDDC: 50000). DDC files use
  * the first I/Q channel and hdr.spectrum (zeros when absent). A recorded
  * TVR frame uses the next frame's previous PRT for its playback interval.
- * --board-port listens for TVR commands and answers the sender unless
- * --no-board is set.
+ * The TVR control server listens on TCP port 5000 (--board-port N) unless
+ * --no-board is set. Commands and replies share one persistent connection.
  */
 #if defined(_WIN32)
 #  ifndef _CRT_SECURE_NO_WARNINGS

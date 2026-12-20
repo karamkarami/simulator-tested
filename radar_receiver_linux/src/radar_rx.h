@@ -726,17 +726,19 @@ int  board_parse_command(const char *text, int *write, int *address, int *value)
 /* Parses an answer to the command (write, address, value): returns 1 with *returned, else 0. */
 int  board_parse_reply(const char *text, int write, int address, int value, uint32_t *returned);
 
-/* Client of the receiver: sends to host:port, receives the answers on replyPort. */
+/* RDDC uses UDP with a separate reply port. TVR connects to the board on the
+ * first command and reuses the same TCP connection for commands and replies. */
 typedef struct BoardLink BoardLink;
 BoardLink *board_link_open(const char *host, int port, int replyPort, char *err, size_t errLen);
+BoardLink *board_link_open_tcp(const char *host, int port, char *err, size_t errLen);
 /* One command with its answer: waits timeout_s for it and sends it again up to 'retries' times.
  * Returns 1 with *returned, 0 when the board did not answer, -1 on a socket error. */
 int  board_link_exchange(BoardLink *l, int write, int address, int value, double timeout_s, int retries,
                          uint32_t *returned);
 void board_link_close(BoardLink *l);
 
-/* Simulator: NULL replyHost selects TVR and replies to the sender. The RDDC simulator uses
- * its explicit replyHost:replyPort and extended register map. board_sim_poll()
+/* Simulator: NULL replyHost selects the TVR TCP server. The RDDC simulator uses
+ * its explicit UDP replyHost:replyPort and extended register map. board_sim_poll()
  * answers the commands that arrived (never waits; wait_ms > 0: waits up to that long for the
  * first one) and returns how many; *written (may be NULL) gets a bit per address written
  * (written[addr / 32] bit addr % 32, 8 words). The registers start with regs[256]. */

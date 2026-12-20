@@ -639,8 +639,11 @@ static void start_board(App *app)
     app->board = board_control_start(bi, app->cfg.radarMode, &cur, err, sizeof err);
     if (!app->board) fprintf(stderr, "Radar Settings off: %s\n", err);
     else {
-        fprintf(stderr, "Radar Settings: board %s:%d, answers on UDP port %d, %d mode(s) of %s\n", bi->host, bi->port,
-                bi->replyPort, bi->nModes, mPath);
+        if (bi->tvr)
+            fprintf(stderr, "Radar Settings: TVR board TCP %s:%d, %s\n", bi->host, bi->port, mPath);
+        else
+            fprintf(stderr, "Radar Settings: board %s:%d, answers on UDP port %d, %d mode(s) of %s\n", bi->host, bi->port,
+                    bi->replyPort, bi->nModes, mPath);
         board_control_request(app->board, BOARD_REQ_CHECK, 0, 0, NULL);
     }
     free(bi);

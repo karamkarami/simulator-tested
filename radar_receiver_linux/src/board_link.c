@@ -1,12 +1,13 @@
 /*
- * board_link.c - the ASCII commands of the VBDR board over UDP: the client of the receiver
+ * board_link.c - the ASCII commands of the VBDR board over TCP: the client of the receiver
  * (board_link_*) and the simulator acting as the board (board_sim_*), with the text of the
  * commands and answers (README "VBDR stream and board control"):
  *
  *   write:  "CNTL W 0x02 0x1C"  ->  "CNTL W 0x02 0x1C Returned Value = 0x00000000"
  *   read:   "CNTL R 0x02 0x00"  ->  "CNTL R 0x02 0x00 Returned Value = 0x0000001C"
  *
- * The TVR board listens on UDP port 5000 and replies to the sender of the command.
+ * The TVR board listens on TCP port 5000. Commands and replies share one stream.
+ * The RDDC simulator keeps its UDP commands and separate reply port.
  */
 #if defined(_WIN32)
 #  ifndef _CRT_SECURE_NO_WARNINGS
@@ -29,6 +30,7 @@ typedef SOCKET sock_t;
 #  include <fcntl.h>
 #  include <netdb.h>
 #  include <netinet/in.h>
+#  include <netinet/tcp.h>
 #  include <sys/select.h>
 #  include <sys/socket.h>
 #  include <unistd.h>
@@ -174,7 +176,7 @@ static void net_stop(void)
 #endif
 }
 
-static int resolve(const char *host, int port, struct sockaddr_in *addr)
+static int resolve(const char *host, int port, int type, struct sockaddr_in *addr)
 {
     memset(addr, 0, sizeof *addr);
     addr->sin_family = AF_INET;
@@ -183,63 +185,143 @@ static int resolve(const char *host, int port, struct sockaddr_in *addr)
     struct addrinfo hints, *res = NULL;
     memset(&hints, 0, sizeof hints);
     hints.ai_family = AF_INET;
-    hints.ai_socktype = SOCK_DGRAM;
+    hints.ai_socktype = type;
     if (getaddrinfo(host, NULL, &hints, &res) != 0 || !res) return 0;
     addr->sin_addr = ((struct sockaddr_in *)res->ai_addr)->sin_addr;
     freeaddrinfo(res);
     return 1;
 }
 
-/* A UDP socket bound to port (all interfaces); BAD_SOCKET with err on failure. */
-static sock_t bound_socket(int port, char *err, size_t errLen)
+/* TVR uses fixed-width ASCII, without a length prefix or a required terminator. */
+enum { COMMAND_BYTES = 16, REPLY_BYTES = 44, MAX_CLIENTS = 8 };
+
+static int nonblocking(sock_t s)
 {
-    sock_t s = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
+#ifdef _WIN32
+    u_long on = 1;
+    return ioctlsocket(s, FIONBIO, &on) == 0;
+#else
+    if (s >= FD_SETSIZE) return 0;
+    const int flags = fcntl(s, F_GETFL, 0);
+    return flags >= 0 && fcntl(s, F_SETFL, flags | O_NONBLOCK) == 0;
+#endif
+}
+
+static int tcp_prepare(sock_t s)
+{
+    const int yes = 1;
+#ifdef SO_NOSIGPIPE
+    if (setsockopt(s, SOL_SOCKET, SO_NOSIGPIPE, &yes, sizeof yes) != 0) return 0;
+#endif
+    setsockopt(s, IPPROTO_TCP, TCP_NODELAY, (const char *)&yes, sizeof yes);
+    return nonblocking(s);
+}
+
+static int would_block(void)
+{
+#ifdef _WIN32
+    const int e = WSAGetLastError();
+    return e == WSAEWOULDBLOCK || e == WSAEINPROGRESS || e == WSAEINTR;
+#else
+    return errno == EAGAIN || errno == EWOULDBLOCK || errno == EINPROGRESS || errno == EINTR;
+#endif
+}
+
+static sock_t bound_socket(int port, int tcp, char *err, size_t errLen)
+{
+    const char *protocol = tcp ? "TCP" : "UDP";
+    sock_t s = socket(AF_INET, tcp ? SOCK_STREAM : SOCK_DGRAM, 0);
     if (s == BAD_SOCKET) {
-        snprintf(err, errLen, "cannot create a UDP socket");
+        snprintf(err, errLen, "cannot create a %s socket", protocol);
         return BAD_SOCKET;
     }
+#ifndef _WIN32
+    if (tcp) {
+        const int yes = 1;
+        setsockopt(s, SOL_SOCKET, SO_REUSEADDR, &yes, sizeof yes);
+    }
+#endif
     struct sockaddr_in a;
     memset(&a, 0, sizeof a);
     a.sin_family = AF_INET;
     a.sin_addr.s_addr = htonl(INADDR_ANY);
     a.sin_port = htons((uint16_t)port);
-    if (bind(s, (struct sockaddr *)&a, (socklen_t)sizeof a) != 0) {
-        snprintf(err, errLen, "cannot bind UDP port %d (in use?)", port);
+    if (bind(s, (struct sockaddr *)&a, (socklen_t)sizeof a) != 0 ||
+        (tcp && (!nonblocking(s) || listen(s, MAX_CLIENTS) != 0))) {
+        snprintf(err, errLen, "cannot bind %s port %d (in use?)", protocol, port);
         close_socket(s);
         return BAD_SOCKET;
     }
     return s;
 }
 
-/* Waits up to ms for a datagram (ms <= 0: does not wait). 1 readable, 0 timeout, -1 error. */
-static int wait_readable(sock_t s, double ms)
+static struct timeval wait_time(double ms)
 {
-    fd_set set;
-    FD_ZERO(&set);
-    FD_SET(s, &set);
     struct timeval tv;
     if (ms < 0) ms = 0;
     tv.tv_sec = (long)(ms / 1000.0);
     tv.tv_usec = (long)((ms - 1000.0 * (double)tv.tv_sec) * 1000.0);
-#ifdef _WIN32
-    const int r = select(0, &set, NULL, NULL, &tv);
-    return r == SOCKET_ERROR ? -1 : r > 0;
-#else
-    const int r = select(s + 1, &set, NULL, NULL, &tv);
-    if (r < 0) return errno == EINTR ? 0 : -1;
-    return r > 0;
+    return tv;
+}
+
+/* Windows reports a failed nonblocking connect in the exception set. */
+static int wait_socket(sock_t s, int writing, double ms)
+{
+    fd_set set, errors;
+    FD_ZERO(&set);
+    FD_SET(s, &set);
+    errors = set;
+    struct timeval tv = wait_time(ms);
+    const int r = select((int)s + 1, writing ? NULL : &set, writing ? &set : NULL, &errors, &tv);
+    return r < 0 || FD_ISSET(s, &errors) ? -1 : r > 0;
+}
+
+/* Nonblocking helpers return 1 for a complete frame, 0 when more I/O is
+ * needed and -1 on disconnect or error. Never read into the next frame. */
+static int tcp_read(sock_t s, char *buf, int size, int *used)
+{
+    const int n = (int)recv(s, buf + *used, size - *used, 0);
+    if (n <= 0) return n < 0 && would_block() ? 0 : -1;
+    const int end = *used + n;
+    /* Synchronize on the ASCII prefix even after garbage or a delimiter.
+     * An incomplete prefix, like the rest of a frame, can span reads. */
+    static const char prefix[] = "CNTL ";
+    for (int i = *used; i < end; i++) {
+        const char c = buf[i];
+        if (c == '\r' || c == '\n' || c == '\0') {
+            *used = 0;
+            continue;
+        }
+        if (*used < (int)sizeof prefix - 1 && c != prefix[*used]) {
+            *used = 0;
+            if (c != prefix[0]) continue;
+        }
+        buf[(*used)++] = c;
+    }
+    if (*used < size) return 0;
+    buf[size] = 0;
+    *used = 0;
+    return 1;
+}
+
+static int tcp_write(sock_t s, const char *buf, int size, int *sent)
+{
+    int flags = 0;
+#ifdef MSG_NOSIGNAL
+    flags = MSG_NOSIGNAL;
 #endif
+    const int n = (int)send(s, buf + *sent, size - *sent, flags);
+    if (n <= 0) return n < 0 && would_block() ? 0 : -1;
+    *sent += n;
+    return *sent == size;
 }
 
 /* Receives one datagram as a 0-terminated text (at most len - 1 bytes). Returns its length or -1. */
-static int recv_text(sock_t s, char *buf, size_t len, struct sockaddr_in *from)
+static int recv_text(sock_t s, char *buf, size_t len)
 {
-    struct sockaddr_in a;
-    socklen_t al = (socklen_t)sizeof a;
-    const int n = (int)recvfrom(s, buf, (int)len - 1, 0, (struct sockaddr *)&a, &al);
+    const int n = (int)recvfrom(s, buf, (int)len - 1, 0, NULL, NULL);
     if (n < 0) return -1;
     buf[n] = 0;
-    if (from) *from = a;
     return n;
 }
 
@@ -250,9 +332,10 @@ static int recv_text(sock_t s, char *buf, size_t len, struct sockaddr_in *from)
 struct BoardLink {
     sock_t             sock;
     struct sockaddr_in board;
+    int                tcp;
 };
 
-BoardLink *board_link_open(const char *host, int port, int replyPort, char *err, size_t errLen)
+static BoardLink *open_link(const char *host, int port, int replyPort, int tcp, char *err, size_t errLen)
 {
     if (!net_start()) {
         snprintf(err, errLen, "WSAStartup failed");
@@ -260,13 +343,16 @@ BoardLink *board_link_open(const char *host, int port, int replyPort, char *err,
     }
     BoardLink *l = calloc(1, sizeof *l);
     if (!l) { net_stop(); snprintf(err, errLen, "out of memory"); return NULL; }
-    if (!resolve(host, port, &l->board)) {
+    if (!resolve(host, port, tcp ? SOCK_STREAM : SOCK_DGRAM, &l->board)) {
         snprintf(err, errLen, "unknown board address %s", host);
         free(l);
         net_stop();
         return NULL;
     }
-    l->sock = bound_socket(replyPort, err, errLen);
+    l->tcp = tcp;
+    l->sock = BAD_SOCKET;
+    if (tcp) return l;   /* connect on the control thread, not the UI thread */
+    l->sock = bound_socket(replyPort, 0, err, errLen);
     if (l->sock == BAD_SOCKET) {
         free(l);
         net_stop();
@@ -275,12 +361,66 @@ BoardLink *board_link_open(const char *host, int port, int replyPort, char *err,
     return l;
 }
 
+BoardLink *board_link_open(const char *host, int port, int replyPort, char *err, size_t errLen)
+{
+    return open_link(host, port, replyPort, 0, err, errLen);
+}
+
+BoardLink *board_link_open_tcp(const char *host, int port, char *err, size_t errLen)
+{
+    return open_link(host, port, 0, 1, err, errLen);
+}
+
+static int tcp_exchange(BoardLink *l, const char *cmd, int write, int address, int value,
+                        double deadline, uint32_t *returned)
+{
+    if (l->sock == BAD_SOCKET) {
+        l->sock = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+        if (l->sock == BAD_SOCKET || !tcp_prepare(l->sock)) return -1;
+        if (connect(l->sock, (struct sockaddr *)&l->board, sizeof l->board) != 0) {
+            if (!would_block()) return -1;
+            const int ready = wait_socket(l->sock, 1, (deadline - now_seconds()) * 1e3);
+            if (ready <= 0) return ready;
+            int error = 0;
+            socklen_t len = sizeof error;
+            if (getsockopt(l->sock, SOL_SOCKET, SO_ERROR, (char *)&error, &len) != 0 || error) return -1;
+        }
+    }
+
+    char reply[REPLY_BYTES + 1];
+    int sent = 0, used = 0;
+    for (;;) {
+        const double left = deadline - now_seconds();
+        if (left <= 0) return 0;
+        const int ready = wait_socket(l->sock, sent < COMMAND_BYTES, left * 1e3);
+        if (ready <= 0) return ready;
+        if (sent < COMMAND_BYTES) {
+            if (tcp_write(l->sock, cmd, COMMAND_BYTES, &sent) < 0) return -1;
+        } else {
+            const int r = tcp_read(l->sock, reply, REPLY_BYTES, &used);
+            if (r < 0) return -1;
+            if (r && board_parse_reply(reply, write, address, value, returned)) return 1;
+        }
+    }
+}
+
 int board_link_exchange(BoardLink *l, int write, int address, int value, double timeout_s, int retries,
                         uint32_t *returned)
 {
     char cmd[64], buf[512];
     board_format_command(cmd, sizeof cmd, write, address, value);
-    while (wait_readable(l->sock, 0) > 0 && recv_text(l->sock, buf, sizeof buf, NULL) >= 0) {}   /* old answers */
+    if (l->tcp) {
+        int result = 0;
+        for (int attempt = 0; attempt <= retries; attempt++) {
+            result = tcp_exchange(l, cmd, write, address, value, now_seconds() + timeout_s, returned);
+            if (result == 1) break;
+            /* A late or partial answer must never be used by a later command. */
+            if (l->sock != BAD_SOCKET) close_socket(l->sock);
+            l->sock = BAD_SOCKET;
+        }
+        return result;
+    }
+    while (wait_socket(l->sock, 0, 0) > 0 && recv_text(l->sock, buf, sizeof buf) >= 0) {}   /* old answers */
     for (int attempt = 0; attempt <= retries; attempt++) {
         if (sendto(l->sock, cmd, (int)strlen(cmd), 0, (const struct sockaddr *)&l->board, (socklen_t)sizeof l->board) < 0)
             return -1;
@@ -288,10 +428,10 @@ int board_link_exchange(BoardLink *l, int write, int address, int value, double 
         for (;;) {
             const double left_ms = (deadline - now_seconds()) * 1e3;
             if (left_ms <= 0) break;
-            const int r = wait_readable(l->sock, left_ms);
+            const int r = wait_socket(l->sock, 0, left_ms);
             if (r < 0) return -1;
             if (r == 0) continue;
-            if (recv_text(l->sock, buf, sizeof buf, NULL) < 0) continue;   /* e.g. ICMP unreachable (Windows) */
+            if (recv_text(l->sock, buf, sizeof buf) < 0) continue;   /* e.g. ICMP unreachable (Windows) */
             if (board_parse_reply(buf, write, address, value, returned)) return 1;
         }
     }
@@ -301,7 +441,7 @@ int board_link_exchange(BoardLink *l, int write, int address, int value, double 
 void board_link_close(BoardLink *l)
 {
     if (!l) return;
-    close_socket(l->sock);
+    if (l->sock != BAD_SOCKET) close_socket(l->sock);
     free(l);
     net_stop();
 }
@@ -310,7 +450,14 @@ void board_link_close(BoardLink *l)
 /* The simulator as the board                                                */
 /* ------------------------------------------------------------------------ */
 
+typedef struct {
+    sock_t sock;
+    char cmd[COMMAND_BYTES + 1], reply[REPLY_BYTES + 1];
+    int used, sent, replying;
+} BoardClient;
+
 struct BoardSim {
+    BoardClient        clients[MAX_CLIENTS];
     sock_t             sock;
     struct sockaddr_in reply;
     uint8_t            regs[256];
@@ -318,8 +465,13 @@ struct BoardSim {
 };
 
 /* Table of control registers in the TVR protocol. Unsupported requests leave the board unchanged. */
-static int tvr_command_valid(int address, int value)
+static int tvr_command_valid(const char *cmd, int address, int value)
 {
+    /* The shared parser also accepts short hex fields for RDDC. In the
+     * 16-byte TVR frame both fields must have exactly two digits. */
+    if (cmd[6] != ' ' || cmd[11] != ' ' ||
+        !isxdigit((unsigned char)cmd[9]) || !isxdigit((unsigned char)cmd[10]) ||
+        !isxdigit((unsigned char)cmd[14]) || !isxdigit((unsigned char)cmd[15])) return 0;
     switch (address) {
     case 0x00: case 0x28: return value <= 1;
     case 0x01: case 0x05: return value <= 3;
@@ -338,13 +490,14 @@ BoardSim *board_sim_open(int port, const char *replyHost, int replyPort, const u
     BoardSim *b = calloc(1, sizeof *b);
     if (!b) { net_stop(); snprintf(err, errLen, "out of memory"); return NULL; }
     b->tvr = replyHost == NULL;
-    if (!b->tvr && !resolve(replyHost, replyPort, &b->reply)) {
+    if (!b->tvr && !resolve(replyHost, replyPort, SOCK_DGRAM, &b->reply)) {
         snprintf(err, errLen, "unknown address %s of the receiver PC", replyHost);
         free(b);
         net_stop();
         return NULL;
     }
-    b->sock = bound_socket(port, err, errLen);
+    for (int i = 0; i < MAX_CLIENTS; i++) b->clients[i].sock = BAD_SOCKET;
+    b->sock = bound_socket(port, b->tvr, err, errLen);
     if (b->sock == BAD_SOCKET) {
         free(b);
         net_stop();
@@ -353,40 +506,102 @@ BoardSim *board_sim_open(int port, const char *replyHost, int replyPort, const u
     if (regs) memcpy(b->regs, regs, sizeof b->regs);
     b->verbose = verbose;
     if (verbose && b->tvr)
-        fprintf(stderr, "TVR board commands: listening on UDP port %d, replying to sender\n", port);
+        fprintf(stderr, "TVR board commands: listening on TCP port %d\n", port);
     else if (verbose)
         fprintf(stderr, "Board commands: listening on UDP port %d, answers to %s:%d\n", port, replyHost, replyPort);
     return b;
 }
 
+static int answer(BoardSim *b, char *cmd, char *reply, size_t len, uint32_t *written)
+{
+    int write, address, value;
+    if (!board_parse_command(cmd, &write, &address, &value) || (b->tvr && !tvr_command_valid(cmd, address, value))) {
+        if (b->verbose) fprintf(stderr, "board command: unknown \"%.80s\"\n", cmd);
+        return 0;
+    }
+    if (write) {
+        b->regs[address] = (uint8_t)value;
+        if (written) written[address / 32] |= 1u << (address % 32);
+        if (b->verbose) fprintf(stderr, "board command: write %s (0x%02X) = %d\n", board_register_name(address), address, value);
+    } else if (b->verbose) {
+        fprintf(stderr, "board command: read  %s (0x%02X) -> %d\n", board_register_name(address), address, b->regs[address]);
+    }
+    /* Echo the exact command, including the spelling of hexadecimal digits. */
+    cmd[strcspn(cmd, "\r\n")] = 0;
+    snprintf(reply, len, "%s Returned Value = 0x%08X", cmd, write ? 0u : (unsigned)b->regs[address]);
+    return 1;
+}
+
+/* Keep incomplete reads and unsent replies per connection. A slow peer must
+ * never stall the simulator or prevent another receiver from connecting. */
+static int poll_tcp(BoardSim *b, int wait_ms, uint32_t *written)
+{
+    const double deadline = now_seconds() + wait_ms * 1e-3;
+    int count = 0;
+    for (int guard = 0; guard < 256; guard++) {
+        fd_set reads, writes;
+        FD_ZERO(&reads);
+        FD_ZERO(&writes);
+        FD_SET(b->sock, &reads);
+        sock_t highest = b->sock;
+        BoardClient *slot = NULL;
+        for (int i = 0; i < MAX_CLIENTS; i++) {
+            BoardClient *c = &b->clients[i];
+            if (c->sock == BAD_SOCKET) { slot = c; continue; }
+            if (c->replying) FD_SET(c->sock, &writes);
+            else FD_SET(c->sock, &reads);
+            if (c->sock > highest) highest = c->sock;
+        }
+        struct timeval tv = wait_time(count || wait_ms <= 0 ? 0 : (deadline - now_seconds()) * 1e3);
+        if (select((int)highest + 1, &reads, &writes, NULL, &tv) <= 0) break;
+        if (FD_ISSET(b->sock, &reads)) {
+            const sock_t peer = accept(b->sock, NULL, NULL);
+            if (peer != BAD_SOCKET) {
+                if (!slot || !tcp_prepare(peer)) close_socket(peer);
+                else {
+                    memset(slot, 0, sizeof *slot);
+                    slot->sock = peer;
+                }
+            }
+        }
+        for (int i = 0; i < MAX_CLIENTS; i++) {
+            BoardClient *c = &b->clients[i];
+            if (c->sock == BAD_SOCKET) continue;
+            if (c->replying) {
+                if (!FD_ISSET(c->sock, &writes)) continue;
+            } else {
+                if (!FD_ISSET(c->sock, &reads)) continue;
+                const int r = tcp_read(c->sock, c->cmd, COMMAND_BYTES, &c->used);
+                if (r < 0) goto disconnect;
+                if (!r) continue;
+                count++;
+                if (!answer(b, c->cmd, c->reply, sizeof c->reply, written)) continue;
+                c->sent = 0;
+            }
+            const int r = tcp_write(c->sock, c->reply, REPLY_BYTES, &c->sent);
+            if (r < 0) goto disconnect;
+            c->replying = !r;
+            continue;
+disconnect:
+            close_socket(c->sock);
+            c->sock = BAD_SOCKET;
+        }
+    }
+    return count;
+}
+
 int board_sim_poll(BoardSim *b, int wait_ms, uint32_t *written)
 {
     if (!b) return 0;
+    if (b->tvr) return poll_tcp(b, wait_ms, written);
     int n = 0;
     char buf[512], reply[560];
     for (int guard = 0; guard < 256; guard++) {
-        if (wait_readable(b->sock, n == 0 ? wait_ms : 0) <= 0) break;
-        struct sockaddr_in from;
-        if (recv_text(b->sock, buf, sizeof buf, &from) < 0) continue;
+        if (wait_socket(b->sock, 0, n == 0 ? wait_ms : 0) <= 0) break;
+        if (recv_text(b->sock, buf, sizeof buf) < 0) continue;
         n++;
-        int write, address, value;
-        if (!board_parse_command(buf, &write, &address, &value) || (b->tvr && !tvr_command_valid(address, value))) {
-            if (b->verbose) fprintf(stderr, "board command: unknown \"%.80s\"\n", buf);
-            continue;
-        }
-        if (write) {
-            b->regs[address] = (uint8_t)value;
-            if (written) written[address / 32] |= 1u << (address % 32);
-            if (b->verbose) fprintf(stderr, "board command: write %s (0x%02X) = %d\n", board_register_name(address), address, value);
-        } else {
-            if (b->verbose) fprintf(stderr, "board command: read  %s (0x%02X) -> %d\n", board_register_name(address), address,
-                                    b->regs[address]);
-        }
-        /* Echo the exact command, including the spelling of hexadecimal digits. */
-        buf[strcspn(buf, "\r\n")] = 0;
-        snprintf(reply, sizeof reply, "%s Returned Value = 0x%08X", buf, write ? 0u : (unsigned)b->regs[address]);
-        const struct sockaddr_in *dest = b->tvr ? &from : &b->reply;
-        sendto(b->sock, reply, (int)strlen(reply), 0, (const struct sockaddr *)dest, (socklen_t)sizeof *dest);
+        if (answer(b, buf, reply, sizeof reply, written))
+            sendto(b->sock, reply, (int)strlen(reply), 0, (const struct sockaddr *)&b->reply, (socklen_t)sizeof b->reply);
     }
     return n;
 }
@@ -404,6 +619,8 @@ void board_sim_set_register(BoardSim *b, int address, uint8_t value)
 void board_sim_close(BoardSim *b)
 {
     if (!b) return;
+    for (int i = 0; i < MAX_CLIENTS; i++)
+        if (b->clients[i].sock != BAD_SOCKET) close_socket(b->clients[i].sock);
     close_socket(b->sock);
     free(b);
     net_stop();
