@@ -16,9 +16,8 @@
 #include "../src/ppi_qt.cpp"
 
 #include <QAbstractItemView>
-#include <QElapsedTimer>
 #include <QEventLoop>
-#include <QThread>
+#include <QTimer>
 #include <array>
 #include <cmath>
 #include <cstdio>
@@ -797,9 +796,11 @@ int main(int argc, char **argv)
             ppi_post_log_status(1, dir.toUtf8().constData(), LOG_SCREEN, &st, nullptr);
             win.refresh();
             const bool rec = win.recording();
-            QElapsedTimer el;
-            el.start();
-            while (el.elapsed() < 2500) { QCoreApplication::processEvents(QEventLoop::AllEvents, 20); QThread::msleep(5); }
+            // Run the same event loop as the PPI so QProcess can drain the raw
+            // video pipe between frames, even on a host with small pipe buffers.
+            QEventLoop recordLoop;
+            QTimer::singleShot(2500, Qt::PreciseTimer, &recordLoop, &QEventLoop::quit);
+            recordLoop.exec();
             win.refresh();
             const bool shown = win.logStatus().contains("screen: recording");
             win.logButton()->click();                     /* stop: the video ends at once */
