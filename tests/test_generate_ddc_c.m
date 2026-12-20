@@ -168,27 +168,36 @@ recv = fullfile(build, 'radar_receiver');  send = fullfile(build, 'radar_stream_
 if isunix && exist(recv, 'file') && exist(send, 'file')
     c = base;
     c.targets = six_targets_scenario();
-    c.sim.sectors_deg = target_sectors(setup_radar(c), c.targets);
+    sys = setup_radar(c);
+    c.sim.sectors_deg = target_sectors(sys, c.targets);
+    sys.cfg = c;
+    nExpected = sum(pulse_schedule(sys).active);
     fc = fullfile(out, 'six_c');
     write_config_m(c, fullfile(out, 'six_cfg.m'));
     export_targets_csv(c.targets, fullfile(out, 'six_targets.csv'));
     t0 = tic;
-    [st, txt] = system(sprintf('"%s" --config-m "%s" --targets "%s" --out "%s" --no-raw --quiet', gen, ...
+    [st, txt] = system(sprintf('"%s" --config-m "%s" --targets "%s" --out "%s" --no-raw --quiet 2>&1', gen, ...
                                fullfile(out, 'six_cfg.m'), fullfile(out, 'six_targets.csv'), fc));
     tGen = toc(t0);
     nFiles = numel(dir(fullfile(fc, 'ddc_*.mat')));
+    if st ~= 0 || nFiles == 0 || nFiles ~= nExpected
+        error('radar_generate_ddc exited with status %d and wrote %d of %d PRIs in %s.\n%s', st, nFiles, nExpected, fc, txt);
+    end
     cfgFile = fullfile(out, 'six.bin');  rec = fullfile(out, 'six.rec');  plotsCsv = fullfile(out, 'six_plots.csv');
     done = fullfile(out, 'six.done');  logf = fullfile(out, 'six.log');
     evalc('export_receiver_config(c, cfgFile)');
     port = 50420;
-    system(sprintf('("%s" --config "%s" --port %d --record "%s" --plots-csv "" --idle-timeout 10 --quiet > "%s" 2>&1; echo $? > "%s") &', ...
-                   recv, cfgFile, port, rec, logf, done));
+    st = system(sprintf('("%s" --config "%s" --port %d --record "%s" --plots-csv "" --idle-timeout 10 --quiet > "%s" 2>&1; echo $? > "%s") &', ...
+                        recv, cfgFile, port, rec, logf, done));
+    if st ~= 0, error('Could not launch radar_receiver on UDP port %d (status %d). See %s.', port, st, logf); end
     pause(2);
-    [st2, txt2] = system(sprintf('"%s" "%s" --port %d --speed 0.05 --no-gaps --quiet', send, fc, port));
-    t = tic;
-    while ~exist(done, 'file') && toc(t) < 300, pause(1); end
-    [~, rtxt] = system(sprintf('"%s" --config "%s" --replay "%s" --plots-csv "%s" --no-skip --quiet 2>&1', recv, ...
-                               cfgFile, rec, plotsCsv));
+    [st, txt] = system(sprintf('"%s" "%s" --port %d --speed 0.05 --no-gaps --quiet 2>&1', send, fc, port));
+    if st ~= 0, error('radar_stream_send exited with status %d.\n%s', st, txt); end
+    wait_for_receiver(done, logf, 300);
+    [st, rtxt] = system(sprintf('"%s" --config "%s" --replay "%s" --plots-csv "%s" --no-skip --quiet 2>&1', recv, ...
+                                cfgFile, rec, plotsCsv));
+    check_receiver_pris(st, rtxt, nExpected);
+    fprintf('  Six-target replay:\n%s', rtxt);
     P = csvread_skip(plotsCsv);
     found = false(1, numel(c.targets));
     for i = 1:numel(c.targets)
@@ -198,13 +207,10 @@ if isunix && exist(recv, 'file') && exist(send, 'file')
         end
     end
     nOn = sum(found);
-    good = st == 0 && st2 == 0 && nFiles > 0 && all(found);
-    if st ~= 0, fprintf('%s', txt); end
-    if st2 ~= 0, fprintf('%s', txt2); end
+    good = all(found);
     ok = report(sprintf(['six targets: %d PRIs generated in C in %.0f s, through the C receiver: %d plots, %d of %d ', ...
                          'targets found (%s)'], nFiles, tGen, size(P, 1), nOn, numel(found), ...
                         strjoin({c.targets(~found).name}, ' ')), good) && ok;
-    if ~good, fprintf('%s', rtxt); end
 else
     fprintf('  C receiver not built: the six-target check is skipped\n');
 end

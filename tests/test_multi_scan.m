@@ -70,17 +70,19 @@ if ~replayOnly
     info = generate_ddc_files(cfg);
     fprintf('%d DDC files of %d scans in %.0f s (ADC samples at full scale: %.3f%%, worst PRI %.3f%%)\n', ...
             info.nFiles, nScans, toc(t0), 100*info.adcClipped.mean, 100*info.adcClipped.max);
+    if info.nFiles == 0 || info.nFiles ~= nExpected
+        error('generate_ddc_files wrote %d of %d PRIs in %s.', info.nFiles, nExpected, cfg.io.ddcFolder);
+    end
     export_receiver_config(cfg, cfgFile);
     for f = struct2cell(files).', if exist(f{1}, 'file'), delete(f{1}); end, end
     port = 50300 + strcmp(prfMode, 'staggered');
-    system(sprintf(['("%s" --config "%s" --port %d --record "%s" --plots-csv "" --idle-timeout 20 --quiet > "%s" 2>&1; ' ...
-                    'echo $? > "%s") &'], receiver, cfgFile, port, files.rec, files.log, files.done));
+    st = system(sprintf(['("%s" --config "%s" --port %d --record "%s" --plots-csv "" --idle-timeout 20 --quiet > "%s" 2>&1; ' ...
+                         'echo $? > "%s") &'], receiver, cfgFile, port, files.rec, files.log, files.done));
+    if st ~= 0, error('Could not launch radar_receiver on UDP port %d (status %d). See %s.', port, st, files.log); end
     pause(2);
-    [st, txt] = system(sprintf('"%s" "%s" --port %d --speed 0.05 --no-gaps --quiet', sender, cfg.io.ddcFolder, port));
-    if st ~= 0, error('radar_stream_send failed: %s', txt); end
-    t = tic;
-    while ~exist(files.done, 'file') && toc(t) < 300, pause(1); end
-    live = fileread(files.log);
+    [st, txt] = system(sprintf('"%s" "%s" --port %d --speed 0.05 --no-gaps --quiet 2>&1', sender, cfg.io.ddcFolder, port));
+    if st ~= 0, error('radar_stream_send exited with status %d.\n%s', st, txt); end
+    live = wait_for_receiver(files.done, files.log, 300);
     delete(fullfile(cfg.io.ddcFolder, 'ddc_*.mat'));
     tok = regexp(live, 'PRIs processed: (\d+)', 'tokens', 'once');
     drop = regexp(live, '(\d+) PRIs dropped', 'tokens', 'once');
@@ -93,14 +95,11 @@ if replayOnly
     evalc('export_receiver_config(cfg, cfgFile)');   % the tracker and CFAR of this call
 end
 %% The recording through the receiver: every PRI
-[~, rtxt] = system(sprintf('"%s" --config "%s" --replay "%s" --plots-csv "%s" --tracks-csv "%s" --no-skip --quiet 2>&1', ...
-                           receiver, cfgFile, files.rec, files.plots, files.tracks));
+[st, rtxt] = system(sprintf('"%s" --config "%s" --replay "%s" --plots-csv "%s" --tracks-csv "%s" --no-skip --quiet 2>&1', ...
+                            receiver, cfgFile, files.rec, files.plots, files.tracks));
+check_receiver_pris(st, rtxt, nExpected);
 fprintf('%s', rtxt);
-nPri = str2double(regexp(rtxt, 'PRIs processed: (\d+)', 'tokens', 'once'));
-nInc = str2double(regexp(rtxt, 'incomplete PRIs (\d+)', 'tokens', 'once'));
-lost = ~isempty(regexp(rtxt, 'PRIs ignored|dropped', 'once'));
-good = nPri == nExpected && nInc == 0 && ~lost;
-ok = report(sprintf('recording: %d of %d PRIs, %d incomplete, none ignored', nPri, nExpected, nInc), good);
+fprintf('  recording: %d complete PRIs, none ignored or dropped\n', nExpected);
 ms = str2double(regexp(rtxt, 'Processing time per PRI: ([\d.]+) ms', 'tokens', 'once'));
 out.msPerPri = ms;
 
@@ -146,7 +145,7 @@ expected = ~blind & inRange;
 good = all(covered(expected)) && nFalse == 0;
 ok = report(sprintf(['%d tracks, %d confirmed: on %d of the %d targets not at a blind speed and in range ', ...
                      'for %d looks (%s), %d false confirmed track(s)%s'], numel(ids), nConf, sum(covered & expected), ...
-                    sum(expected), sys.track.confirmHits, strjoin({cfg.targets(expected).name}, ' '), nFalse, txt), good) && ok;
+                    sum(expected), sys.track.confirmHits, strjoin({cfg.targets(expected).name}, ' '), nFalse, txt), good);
 out.nTracks = numel(ids);  out.nConfirmed = nConf;  out.nFalseConfirmed = nFalse;
 
 % false plots: plots more than 1 km / 3 deg from every target

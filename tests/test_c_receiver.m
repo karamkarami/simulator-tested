@@ -110,17 +110,17 @@ else
     cmd = sprintf(['("%s" --config "%s" --port %d --record "%s" --plots-csv "%s" --tracks-csv "%s" ' ...
                    '--idle-timeout 20 --quiet > "%s" 2>&1; echo $? > "%s") &'], receiverBin, cfgFile, port, recFile, ...
                   plotsC, tracksC, liveLog, doneFile);
-    system(cmd);
+    status = system(cmd);
+    if status ~= 0, error('Could not launch radar_receiver on UDP port %d (status %d). See %s.', port, status, liveLog); end
     pause(2);                                       % the receiver opens its socket
     results = run_radar_sim(cfg);
-    tWait = tic;
-    while ~exist(doneFile, 'file') && toc(tWait) < 120
-        pause(1);
+    liveText = wait_for_receiver(doneFile, liveLog, 120);
+    fprintf('\n--- C receiver (live) ---\n%s', liveText);
+    ref.nExpected = sum(pulse_schedule(results.sys).active);
+    if results.nProcessed ~= ref.nExpected
+        error('MATLAB processed %d of %d scheduled PRIs.', results.nProcessed, ref.nExpected);
     end
-    if ~exist(doneFile, 'file')
-        error('The C receiver did not stop (see %s)', liveLog);
-    end
-    fprintf('\n--- C receiver (live) ---\n%s', fileread(liveLog));
+    check_receiver_pris(0, liveText, ref.nExpected);
     ref.plots = results.plots;                      % MATLAB plots and the axes needed to compare
     ref.axes = compare_axes(results.sys);
     ref.trackLog = results.tracker.log;
@@ -137,10 +137,14 @@ else
 end
 
 %% Replay of the recording: same plots, processing time
-system(sprintf('"%s" --config "%s" --replay "%s" --plots-csv "%s" --quiet > "%s" 2>&1', ...
-               receiverBin, cfgFile, recFile, plotsR, replayLog));
+status = system(sprintf('"%s" --config "%s" --replay "%s" --plots-csv "%s" --quiet > "%s" 2>&1', ...
+                        receiverBin, cfgFile, recFile, plotsR, replayLog));
 logText = fileread(replayLog);
 fprintf('\n--- C receiver (replay) ---\n%s', logText);
+if ~isfield(ref, 'nExpected')                         % reference saved by an earlier release
+    ref.nExpected = sum(pulse_schedule(setup_radar(cfg)).active);
+end
+check_receiver_pris(status, logText, ref.nExpected);
 if liveDone
     same = exist(plotsR, 'file') && strcmp(fileread(plotsR), fileread(plotsC));
     fprintf('Replay plots identical to the live plots: %s\n', ternary(same, 'yes', 'NO'));
