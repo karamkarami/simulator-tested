@@ -314,7 +314,8 @@ if(RADAR_BUILD_TESTS)
 
     add_executable(test_tracker tests/test_tracker.c)
     target_link_libraries(test_tracker PRIVATE radar_core)
-    add_test(NAME tracker COMMAND test_tracker ${CMAKE_CURRENT_SOURCE_DIR}/config/radar_config.bin)
+    add_test(NAME tracker COMMAND test_tracker ${CMAKE_CURRENT_SOURCE_DIR}/config/radar_config.bin
+             ${CMAKE_CURRENT_SOURCE_DIR}/config/radar_config_1ch.bin)
 
     add_executable(test_ddc_files tests/test_ddc_files.c)
     target_link_libraries(test_ddc_files PRIVATE radar_core radar_ddc_files)
@@ -396,8 +397,14 @@ if(RADAR_BUILD_TESTS)
         set_tests_properties(export_${variant} PROPERTIES FIXTURES_SETUP exported_${variant})
         set_tests_properties(core_${variant} PROPERTIES FIXTURES_REQUIRED exported_${variant})
     endforeach()
-    add_test(NAME tracker_tomht COMMAND test_tracker ${CMAKE_CURRENT_BINARY_DIR}/radar_config_tomht.bin)
-    set_tests_properties(tracker_tomht PROPERTIES FIXTURES_REQUIRED exported_tomht)
+    # The IMM weights and gates depend on dimension. Export both configurations.
+    add_test(NAME export_tomht_2d COMMAND radar_export_config --quiet
+             --set "cfg.track.method = 'tomht'; cfg.track.dim = '2d';"
+             --out ${CMAKE_CURRENT_BINARY_DIR}/radar_config_tomht_2d.bin)
+    set_tests_properties(export_tomht_2d PROPERTIES FIXTURES_SETUP exported_tomht_2d)
+    add_test(NAME tracker_tomht COMMAND test_tracker ${CMAKE_CURRENT_BINARY_DIR}/radar_config_tomht.bin
+             ${CMAKE_CURRENT_BINARY_DIR}/radar_config_tomht_2d.bin)
+    set_tests_properties(tracker_tomht PROPERTIES FIXTURES_REQUIRED "exported_tomht;exported_tomht_2d")
     # radar_generate_ddc: a few PRIs of the default configuration (targets, terrain clutter,
     # noise), read back as DDC files
     add_test(NAME generate_ddc COMMAND radar_generate_ddc --quiet --no-raw --max-pulses 4

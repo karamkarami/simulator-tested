@@ -1,11 +1,9 @@
 /*
- * test_tracker.c - the C trackers (tracker.c: EKF in tracker_ekf.c, PMBM in
- * tracker_pmbm.c, as cfg.track.method of the configuration) against the
- * MATLAB trackers.
+ * test_tracker.c - the C trackers (EKF, PMBM and TOMHT) against the MATLAB trackers.
  *
- *   test_tracker CONFIG                      self tests: two crossing targets, 3-D and 2-D;
- *                                            GNN with two targets 200 m apart;
- *                                            speed gate (3 m/s deleted, 100 m/s kept)
+ *   test_tracker CONFIG                      self tests in the exported dimension
+ *   test_tracker CONFIG_3D CONFIG_2D         crossing targets in both dimensions,
+ *                                            GNN and speed gate in 2-D
  *   test_tracker CONFIG PLOTS.csv LOG.csv TEND
  *       CONFIG:    exported for the case (export_receiver_config.m): dimension,
  *                  motion model, gate and GNN batch as in tests/test_tracker.m
@@ -56,9 +54,9 @@ static double gauss(void)
 }
 
 /* Two targets crossing each other, 6 scans, plot errors as configured. */
-static void self_test(RadarConfig *cfg, int dim)
+static void self_test(const RadarConfig *cfg)
 {
-    cfg->trackDim = dim;
+    const int dim = cfg->trackDim;
     Tracker t;
     tracker_init(&t, cfg);
     const double p0[2][3] = { { 20e3, 5e3, 2000 }, { 20e3, -5e3, 3000 } };
@@ -99,7 +97,10 @@ static void self_test(RadarConfig *cfg, int dim)
         if (dim == 3) printf(", height %.0f m (true %.0f)", r.alt_m, p0[i][2]);
         printf("\n");
         CHECK(r.hits == 6, "%d-D: track %u has %d updates (expected 6)", dim, r.id, r.hits);
-        if (dim == 3) CHECK(hypot(ex, ey) < 300 && ev < 30, "%d-D: track %u too far from its target", dim, r.id);
+        /* A 2-D track without elevation uses the slant range as its horizontal range. */
+        const double rho = hypot(p0[i][0] + v[i][0] * tt, p0[i][1] + v[i][1] * tt);
+        const double bias = dim == 2 ? hypot(rho, p0[i][2] - h) - rho : 0.0;
+        CHECK(hypot(ex, ey) < 300 + bias && ev < 30, "%d-D: track %u too far from its target", dim, r.id);
         if (dim == 3) CHECK(fabs(r.alt_m - p0[i][2]) < 400, "%d-D: height of track %u", dim, r.id);
     }
     CHECK(confirmed == 2, "%d-D: %d confirmed tracks (expected 2)", dim, confirmed);
@@ -109,9 +110,8 @@ static void self_test(RadarConfig *cfg, int dim)
 /* GNN: two targets 200 m apart in range at azimuth 30 deg, receding at 100 m/s,
  * plots without errors (as gnn_case in tests/test_tracker.m). At the second
  * scan plot 1 is closer to track 2: only the global assignment keeps the tracks. */
-static void gnn_test(RadarConfig *cfg)
+static void gnn_test(const RadarConfig *cfg)
 {
-    cfg->trackDim = 2;
     Tracker t;
     tracker_init(&t, cfg);
     const double R0[2] = { 20e3, 20.2e3 }, v = 100.0, az = 30.0, T = cfg->scanTime_s;
@@ -143,15 +143,14 @@ static void gnn_test(RadarConfig *cfg)
 }
 
 /* Speed gate: a target at 3 m/s and one at 100 m/s, plots without errors,
- * 2-D, 4 scans. Without the gate both have a track; with minSpeed = 5 m/s the
- * slow track is deleted at its second update (with one update it is kept:
- * its velocity is not measured yet), the fast one is kept. */
+ * 2-D, 4 scans. Both targets start a tentative track. With minSpeed = 5 m/s,
+ * the slow target must not confirm. The IMM filter may need more than two
+ * hits to estimate its speed and later plots may start new tentative tracks. */
 static void min_speed_test(RadarConfig *cfg)
 {
     const double speed[2] = { 3.0, 100.0 }, R0 = 20e3, az[2] = { 30.0, 120.0 }, T = cfg->scanTime_s;
     const double saved = cfg->trackMinSpeed;
     for (int gate = 0; gate < 2; gate++) {
-        cfg->trackDim = 2;
         cfg->trackMinSpeed = gate ? 5.0 : 0.0;
         Tracker t;
         tracker_init(&t, cfg);
@@ -168,18 +167,30 @@ static void min_speed_test(RadarConfig *cfg)
             }
             tracker_update(&t, d, 2, scan * T, 1, NULL, NULL);
             if (scan == 0) afterFirst = tracker_count(&t);
+            if (gate) {
+                for (int j = 0; j < tracker_count(&t); j++) {
+                    Track r;
+                    tracker_report(&t, j, &r);
+                    CHECK(r.hits < 2 || hypot(r.vel_mps[0], r.vel_mps[1]) >= cfg->trackMinSpeed,
+                          "speed gate: track %u below threshold after %d hits", r.id, r.hits);
+                }
+            }
         }
         int nSlow = 0, nFast = 0;
         for (int j = 0; j < tracker_count(&t); j++) {
             Track r;
             tracker_report(&t, j, &r);
+            if (!r.confirmed) continue;
             const double v = hypot(r.vel_mps[0], r.vel_mps[1]);
-            if (v < 50) nSlow++; else nFast++;
+            const int fast = v >= 50;
+            CHECK(r.hits == 4 && fabs(v - speed[fast]) < 1.0,
+                  "speed gate: track %u has %d updates at %.1f m/s", r.id, r.hits, v);
+            if (fast) nFast++; else nSlow++;
             printf("  speed gate %s: track %u, %d updates, speed %.1f m/s\n", gate ? "5 m/s" : "off", r.id, r.hits, v);
         }
         CHECK(afterFirst == 2, "speed gate %s: %d tracks after the first scan (expected 2)", gate ? "on" : "off",
               afterFirst);
-        CHECK(nFast == 1 && nSlow == (gate ? 0 : 1), "speed gate %s: %d slow and %d fast tracks (expected %d and 1)",
+        CHECK(nFast == 1 && nSlow == (gate ? 0 : 1), "speed gate %s: %d slow and %d fast confirmed tracks (expected %d and 1)",
               gate ? "on" : "off", nSlow, nFast, gate ? 0 : 1);
         tracker_free(&t);
     }
@@ -296,8 +307,8 @@ static int compare_with_matlab(RadarConfig *cfg, const char *plotsPath, const ch
 
 int main(int argc, char **argv)
 {
-    if (argc < 2) {
-        printf("usage: test_tracker CONFIG [PLOTS.csv LOG.csv TEND]\n");
+    if (argc != 2 && argc != 3 && argc != 5) {
+        printf("usage: test_tracker CONFIG [CONFIG_2D | PLOTS.csv LOG.csv TEND]\n");
         return 2;
     }
     RadarConfig cfg;
@@ -307,13 +318,27 @@ int main(int argc, char **argv)
         return 1;
     }
     if (!cfg.trackEnable) printf("(tracking is off in the configuration; its parameters are used anyway)\n");
-    if (argc >= 5) {
+    if (argc == 5) {
         compare_with_matlab(&cfg, argv[2], argv[3], atof(argv[4]));
     } else {
-        self_test(&cfg, 3);
-        self_test(&cfg, 2);
-        gnn_test(&cfg);
-        min_speed_test(&cfg);
+        /* Gates, measurement densities and IMM-UKF weights depend on the
+         * exported dimension. Changing trackDim alone leaves them stale. */
+        if (argc == 3) {
+            const int method = cfg.trackMethod;
+            CHECK(cfg.trackDim == 3, "expected a 3-D tracker in %s", argv[1]);
+            self_test(&cfg);
+            radar_config_free(&cfg);
+            if (radar_config_load(argv[2], &cfg, err, sizeof err) != 0) {
+                printf("FAIL: configuration %s: %s\n", argv[2], err);
+                return 1;
+            }
+            CHECK(cfg.trackDim == 2 && cfg.trackMethod == method, "expected a matching 2-D tracker in %s", argv[2]);
+        }
+        self_test(&cfg);
+        if (cfg.trackDim == 2) {
+            gnn_test(&cfg);
+            min_speed_test(&cfg);
+        }
     }
     radar_config_free(&cfg);
     printf(failures ? "FAIL\n" : "PASS\n");
