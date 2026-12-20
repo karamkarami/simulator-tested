@@ -1,165 +1,239 @@
 function ok = test_vbdr()
-%TEST_VBDR  VBDR stream (cfg.udp.format = 'vbdr') and the board commands.
-%   1) udp_make_vbdr: label, packet sizes, system parameters and the interleaved channels
-%   2) udp_send_pulse / udp_receive_pulse(rx, 'vbdr') over localhost: the 4 channels intact
-%   3) setup_radar checks: nPackets, carriers in whole MHz in fcMin ... fcMax, at most 4
-%      channels processed, the board options
-%   4) board_command: writes are stored, reads return them, the answers of the slides
-%   5) board_sim_open / board_sim_poll over localhost: a command gets its answer
+%TEST_VBDR  TVR frame bytes, two UDP subchannels, replay and setup checks.
 root = fileparts(fileparts(mfilename('fullpath')));
 addpath(root, fullfile(root, 'src'));
-ok = true;
-
-%% 1) packets
-nS = 1770;
-I = int16(randi([-3000 3000], nS, 3));            % 3 channels: CH4 is sent as zeros
-Q = int16(randi([-3000 3000], nS, 3));
-hdr = struct('pulseNumber', 70000, 'antennaAz_deg', 90, 'pri_s', 1e-3, 'prevPri_s', 1.2e-3);
-vb = struct('format', 'vbdr', 'payloadBytes', 1400, 'nPackets', 22);
-p = udp_make_vbdr(hdr, I, Q, vb, 3);
-lens = cellfun(@numel, p);
-ok = check(numel(p) == 22 && all(lens([1:10 12:21]) == 1428) && lens(11) == 28 + 14224 - 10*1400 && ...
-           lens(22) == lens(11), 'udp_make_vbdr: 22 packets of 1428 bytes, the last of each half shorter') && ok;
-lab = double(typecast(p{12}(1:12), 'uint32'));
-ok = check(isequal(lab, [70000 12 22]) && strcmp(char(p{12}(13:18)), 'Loss=3') && all(p{12}(19:28) == 0), ...
-           'label: stream number, packet number 1-based, packets per stream, "Loss=3" zero padded') && ok;
-half1 = [p{1:11}];  half1 = half1(~ismember(1:numel(half1), reshape((0:10)'*1428 + (1:28), 1, [])));
-par = double(typecast(half1(1:64), 'uint16'));
-ok = check(par(1) == mod(70000, 65536) && par(2) == 16384 && par(4) == hex2dec('5555') && par(5) == 1200 && ...
-           par(6) == 1000 && all(par([3 7:32]) == 0), ...
-           'system parameters: PRF number, azimuth 90 deg = 16384, 0x5555, PRT 1200 / 1000 us') && ok;
-d = typecast(half1(65:end), 'int16');
-ok = check(isequal(d(1:4), [I(1,1) Q(1,1) I(1,2) Q(1,2)]) && isequal(d(5:8), [I(2,1) Q(2,1) I(2,2) Q(2,2)]), ...
-           'half 1: CH1_I, CH1_Q, CH2_I, CH2_Q of every sample') && ok;
-try
-    udp_make_vbdr(hdr, I, Q, struct('payloadBytes', 1400, 'nPackets', 20), 0);
-    ok = check(false, 'udp_make_vbdr refuses a wrong nPackets') && ok;
-catch
-    ok = check(true, 'udp_make_vbdr refuses a wrong nPackets') && ok;
-end
-
-%% 2) localhost
-port = 50124;
+port = 50129;
 try
     rx = udp_receiver_open(port, 2);
-    tx = udp_sender_open(struct('host', '127.0.0.1', 'port', port, 'payloadBytes', 1400, 'format', 'vbdr'), ...
-                         struct('format', 'vbdr', 'payloadBytes', 1000, 'nPackets', []));
-    I2 = I(1:200, :);  Q2 = Q(1:200, :);
-    tx = udp_send_pulse(tx, hdr, I2, Q2);
-    [h, Ir, Qr] = udp_receive_pulse(rx, 'vbdr');
-    udp_sender_close(tx);
-    clear rx
-    ok = check(isequal(Ir(:, 1:3), I2) && isequal(Qr(:, 1:3), Q2) && all(Ir(:, 4) == 0) && h.pulseNumber == 70000 && ...
-               abs(h.antennaAz_deg - 90) < 1e-9 && abs(h.pri_s - 1e-3) < 1e-12 && abs(h.prevPri_s - 1.2e-3) < 1e-12 && ...
-               h.loss == 0 && h.marker == hex2dec('5555') && h.nPackets == 2*ceil((64 + 8*200)/1000), ...
-               'udp_send_pulse / udp_receive_pulse ''vbdr'' over localhost') && ok;
 catch err
-    fprintf('  localhost VBDR stream: SKIPPED (%s)\n', err.message);
+    fprintf('  TVR loopback: SKIPPED (no UDP support: %s)\n', err.message);
+    rx = [];
 end
-
-%% 3) checks of setup_radar
-cfg = radar_config();
-cfg.udp.format = 'vbdr';
-cfg.rx.nChannelsUsedDbf = 1:4;                     % (48 elements: the input files stay as they are)
-cfg.clutter.enable = false;
-sys = setup_radar(cfg);
-ok = check(sys.vbdr.nPackets == 22 && sys.vbdr.f1 == 20 && sys.vbdr.f2 == 20 && isequal(sys.vbdr.stcOptions, [4 4 4 4]), ...
-           'setup_radar: 22 packets, F1 = F2 = 20 MHz above fcMin') && ok;
-ok = expect_error(setfield_path(cfg, 'udp.vbdr.nPackets', 20), 'nPackets', 'a wrong nPackets is refused') && ok;
-c = cfg;  c.wave.long.fc_Hz = 170.5e6;
-ok = expect_error(c, 'whole MHz', 'a carrier of 170.5 MHz is refused (vbdr)') && ok;
-c = cfg;  c.wave.short.fc_Hz = 210e6;
-ok = expect_error(c, 'whole MHz', 'a carrier above fcMax is refused (vbdr)') && ok;
-c = cfg;  c.udp.format = 'rddc';  c.wave.long.fc_Hz = 170.5e6;
-try
-    s = setup_radar(c);
-    ok = check(isnan(s.vbdr.f2), 'rddc: any carrier (F2 NaN)') && ok;
-catch err
-    ok = check(false, ['rddc: any carrier: ' err.message]) && ok;
-end
-c = cfg;  c.rx.nChannelsUsedDbf = 1:8;
-ok = expect_error(c, '4 channels', 'vbdr with 8 DBF elements is refused') && ok;
-c.rx.nChannelsUsedDbf = [1 2];  c.rx.nChannelsUsedSlc = 5;  c.slc.enable = true;
-ok = expect_error(c, '4 channels', 'vbdr with the SLC element 5 is refused') && ok;
-c.rx.nChannelsUsedDbf = 1;  c.rx.nChannelsUsedSlc = [2 3 4];
-try
-    s = setup_radar(c);
-    ok = check(~s.dbf.enabled && s.slc.nAux == 3, 'vbdr with 48 elements: main CH1, SLC with CH2 ... CH4 (J1 ... J3)') && ok;
-catch err
-    ok = check(false, ['vbdr with 48 elements, main CH1, SLC CH2 ... CH4: ' err.message]) && ok;
-end
-ok = expect_error(setfield_path(cfg, 'board.stc', [1 5 1 1]), 'cfg.board.stc', 'an STC value above its options is refused') && ok;
-ok = expect_error(setfield_path(cfg, 'board.operationMode', 9), 'operationMode', 'an operation mode above the options is refused') && ok;
-ok = expect_error(setfield_path(cfg, 'udp.format', 'xyz'), 'udp.format', 'an unknown format is refused') && ok;
-
-%% 4) board commands
-regs = zeros(256, 1);
-[r, regs] = board_command('CNTL W 0x02 0x1C', regs);
-ok = check(strcmp(r, 'CNTL W 0x02 0x1C Returned Value = 0x00000000') && regs(3) == 28, 'write: answer of the slides') && ok;
-r = board_command('CNTL R 0x02 0x00', regs);
-ok = check(strcmp(r, 'CNTL R 0x02 0x00 Returned Value = 0x0000001C'), 'read: answer of the slides') && ok;
-r = board_command('hello', regs);
-ok = check(isempty(r), 'not a command: no answer') && ok;
-
-%% 5) the simulator as the board over localhost
-try
-    cfgB = cfg;
-    cfgB.board.port = 50125;  cfgB.board.replyPort = 50126;
-    b = board_sim_open(cfgB, sys, false);
-    rxB = udp_receiver_open(50126, 2);
-    txB = udp_sender_open(struct('host', '127.0.0.1', 'port', 50125, 'payloadBytes', 100));
-    udp_send_datagram(txB, uint8('CNTL R 0x00 0x00'));
-    t0 = tic;
-    while b.nCommands == 0 && toc(t0) < 2
-        b = board_sim_poll(b);
-        pause(0.01);
+records = cell(1, 2);
+for mode = 0:1
+    cfg = radar_config();
+    cfg.modes.active = mode;
+    cfg = apply_radar_mode(cfg);
+    cfg.udp.format = 'vbdr';
+    cfg.clutter.enable = false;
+    cfg.console.enable = false;
+    cfg.wave.long.fc_Hz = 178e6;
+    if mode == 0
+        cfg.wave.short.fc_Hz = 178e6;
+        cfg.wave.short.codeIndex = 4;
+        cfg.wave.long.codeIndex = 4;
+        n = 1939; ns = 1200; code = 3; lens = [7836 2480];
+    else
+        n = 2221; ns = 600; code = 0; lens = [8964 1280];
     end
-    rep = char(udp_read_any(rxB));
-    udp_sender_close(txB);
-    board_sim_close(b);
-    clear rxB
-    ok = check(strcmp(rep, 'CNTL R 0x00 0x00 Returned Value = 0x00000000'), ...
-               'board_sim_poll answers a read of Radar_Mode (mode 0)') && ok;
-catch err
-    fprintf('  board commands over localhost: SKIPPED (%s)\n', err.message);
-end
-fprintf('VBDR stream and board commands: %s\n', ternary(ok, 'PASS', 'FAIL'));
+    sys = setup_radar(cfg);
+    v = sys.vbdr;
+    assert(v.mode == mode && v.nDdc == n && v.nSpectrum == ns && v.nPackets == 2);
+    assert(v.port == 7121 && v.codeIndex == code && v.rfIndex == 28 && isequal(sys.chDbf, 1));
+    assert(isempty(sys.chSlc) && ~sys.dbf.enabled);
+
+    % The metadata words count complex samples on subchannel 0 and real
+    % samples on subchannel 1. Check explicit byte values, including signs.
+    I = int16([(1:n)' zeros(n, 1)]);  Q = -I;
+    I(1:2, 1) = [-32768; 258];  Q(1:2, 1) = [32767; -2];
+    hdr = pulse_header(sys, pulse_schedule(sys), 1);
+    hdr.pulseNumber = hex2dec('0A0B0C0D');
+    hdr.antennaAz_deg = -90;
+    hdr.prevPri_s = 1200e-6;
+    hdr.spectrum = int16((-1:-1:-ns)');
+    p = udp_make_packets(hdr, I, Q, [], v);
+    assert(isequal(cellfun(@numel, p), lens));
+    for j = 1:2
+        packet = p{j};
+        assert(isequal(packet(1:12), uint8([13 12 11 10 0 0 0 0 1 0 j-1 0])));
+        counts = [n ns];
+        assert(double(packet(13)) + 256*double(packet(14)) == counts(j));
+        assert(double(packet(15)) + 256*double(packet(16)) == lens(j));
+        assert(isequal(packet(17:36), uint8([13 12 0 192 0 0 85 85 176 4 0 0 0 0 0 0 code 0 28 0])));
+        assert(all(packet(37:80) == 0));
+    end
+    assert(isequal(p{1}(81:88), uint8([0 128 255 127 2 1 254 255])));
+    assert(isequal(p{2}(81:84), uint8([255 255 254 255])));
+    prior = rmfield(hdr, 'spectrum');
+    prior.prfNumber = 258;
+    z = udp_make_vbdr(prior, I, Q, v);
+    assert(isequal(z{1}(17:18), uint8([2 1])) && all(z{2}(81:end) == 0)); % board IQ recording
+    prior.prfNumber = 65536;
+    must_fail(@() udp_make_vbdr(prior, I, Q, v), 'PRF number');
+    must_fail(@() udp_make_vbdr(hdr, I(2:end,:), Q(2:end,:), v), 'I/Q samples');
+    bad = hdr; bad.spectrum = bad.spectrum(2:end);
+    must_fail(@() udp_make_vbdr(bad, I, Q, v), 'real IF samples');
+    bad = hdr; bad.ddcT0_s = 0;
+    must_fail(@() udp_make_vbdr(bad, I, Q, v), '2 MHz');
+    if mode == 0, check_counters(hdr, I, Q, v); end
+
+    if ~isempty(rx)
+        cfg.udp.vbdr.port = port;
+        tx = udp_sender_open(cfg.udp, v);
+        tx = udp_send_pulse(tx, hdr, I, Q);
+        [h, a, b, c] = udp_receive_pulse(rx, 'vbdr');
+        assert(tx.loss == 0 && isequal(a, I(:,1)) && isequal(b, Q(:,1)) && isequal(c, hdr.spectrum));
+        assert(h.mode == mode && h.frameNumber == hdr.pulseNumber && h.prfNumber == hex2dec('0C0D'));
+        assert(h.codeIndex == code && h.rfIndex == 28 && h.antennaAz_deg == 270 && abs(h.prevPri_s - 0.0012) < 1e-12);
+
+        % Packet loss at frame rollover, late and duplicate packets, wrong
+        % marker, length, subchannel and inconsistent system parameters.
+        hdr.pulseNumber = 2^32 - 1;
+        old = udp_make_vbdr(hdr, -I, Q, v);
+        hdr.pulseNumber = 2^32;
+        p = udp_make_vbdr(hdr, I, Q, v);
+        udp_send_packets(tx, {old{1}, p{2}, old{2}, p{2}, p{1}(1:end-2)});
+        for offset = [9 11 13 15 19 23 33 35]
+            corrupt = p{1};
+            corrupt(offset) = 255;
+            corrupt(81) = 1;
+            udp_send_datagram(tx, corrupt);
+        end
+        udp_send_datagram(tx, p{1});
+        [h, a, b, c] = udp_receive_pulse(rx, 'vbdr');
+        assert(h.frameNumber == 0 && isequal(a, I(:,1)) && isequal(b, Q(:,1)) && isequal(c, hdr.spectrum));
+        udp_sender_close(tx);
+    end
+    records{mode+1} = check_recording(cfg, rx, port, ns, lens, code);
+    fprintf('  TVR mode %d: %d I/Q + %d IF samples, wire bytes, recording and replay passed\n', mode, n, ns);
 end
 
-function pkt = udp_read_any(rx)
-switch rx.kind
-    case 'java'
-        dp = javaObject('java.net.DatagramPacket', zeros(1, 2048, 'int8'), 2048);
-        rx.obj.receive(dp);
-        data = typecast(int8(dp.getData()), 'uint8');
-        pkt = data(1:dp.getLength());
-    case 'matlab'
-        dg = read(rx.obj, 1, 'uint8');  pkt = uint8(dg.Data);
-    otherwise
-        pkt = uint8(read(rx.obj, rx.obj.NumBytesAvailable, 'uint8'));
-end
-pkt = pkt(:).';
+if ~isempty(rx), check_mixed_replay(rx, port, records); end
+
+% Explicit multi-element configurations still belong to RDDC.
+cfg = radar_config(); cfg.udp.format = 'vbdr'; cfg.clutter.enable = false;
+c = cfg; c.rx.nChannelsUsedDbf = [1 2];
+must_fail(@() setup_radar(c), 'one IQ channel');
+c = cfg; c.rx.nChannelsUsedDbf = 1; c.rx.nChannelsUsedSlc = 2;
+must_fail(@() setup_radar(c), 'one IQ channel');
+c = cfg; c.wave.long.fc_Hz = 170.5e6;
+must_fail(@() setup_radar(c), 'whole MHz');
+c.udp.format = 'rddc'; s = setup_radar(c);
+assert(isnan(s.vbdr.f2) && s.dbf.enabled);
+c = cfg; c.wave.long.fc_Hz = 175e6;
+must_fail(@() setup_radar(c), 'RF index');
+c = cfg; c.wave.short.codeIndex = 2;
+must_fail(@() setup_radar(c), 'codeIndex');
+c = cfg; c.udp.vbdr.port = 65536;
+must_fail(@() setup_radar(c), 'port');
+c = cfg; c.board.operationMode = 2;
+must_fail(@() setup_radar(c), 'operationMode');
+c = cfg; c.rx.nDdc = c.rx.nDdc + 1;
+must_fail(@() setup_radar(c), 'IQ samples');
+c = cfg; c.prf.pri_s = 1050e-6;
+must_fail(@() setup_radar(c), 'noise gate');
+c = cfg; c.modes.active = 2; c = apply_radar_mode(c);
+must_fail(@() setup_radar(c), 'mode 0');
+c = cfg; c.udp.format = 'xyz';
+must_fail(@() setup_radar(c), 'udp.format');
+fprintf('  TVR format and configuration checks passed\n');
+ok = true;
 end
 
-function c = setfield_path(c, path, v)
-f = strsplit(path, '.');
-c = setfield(c, f{:}, v);
+function check_counters(hdr, I, Q, v)
+for bad = {-1, 0.25, NaN, Inf, 1i, [1 2], '2'}
+    h = hdr; h.pulseNumber = bad{1};
+    must_fail(@() udp_make_vbdr(h, I, Q, v), 'frame number');
+end
+for bad = {-1e-7, 65536e-6, NaN, Inf, 1i, [1 2]}
+    h = hdr; h.prevPri_s = bad{1};
+    must_fail(@() udp_make_vbdr(h, I, Q, v), 'previous PRT');
+end
+h = hdr; h.pulseNumber = bitshift(uint64(1), 60) + uint64(258);
+h.prevPri_s = 65535e-6;
+packets = udp_make_vbdr(h, I, Q, v);
+assert(isequal(packets{1}([1:4 17 18 25 26]), uint8([2 1 0 0 2 1 255 255])));
+h.prevPri_s = 0;
+packets = udp_make_vbdr(h, I, Q, v);
+assert(all(packets{1}(25:26) == 0));
 end
 
-function ok = expect_error(cfg, pattern, what)
+function s = check_recording(cfg, rx, port, ns, lens, code)
+% A live PRI, its recording, and both replay tools must agree bit-for-bit,
+% including the actual captured IF noise. Use a single pulse and element.
+cfg.ant.nElements = 1;
+cfg.sim.sectors_deg = [0 0.001];
+cfg.targets = make_target('A', 10, 20e3, 0, 1000, 0, 0);
+cfg.display.enable = false;
+cfg.io.saveRaw = false;
+cfg.io.saveDdc = true;
+cfg.io.outFolder = tempname();
+mkdir(cfg.io.outFolder);
+cleaner = onCleanup(@() rmdir(cfg.io.outFolder, 's')); %#ok<NASGU>
+cfg.io.ddcFolder = fullfile(cfg.io.outFolder, 'ddc');
+cfg.udp.enable = ~isempty(rx);
+cfg.udp.vbdr.port = port;
+cfg.board.port = port + 1;
+results = run_radar_sim(cfg);
+assert(results.nProcessed == 1);
+s = load(fullfile(cfg.io.ddcFolder, 'ddc_0000001.mat'));
+x = s.hdr.spectrum;
+assert(isa(x, 'int16') && isequal(size(x), [ns 1]) && any(x));
+if isempty(rx), return; end
+check_frame(rx, s, code);
+stats = replay_ddc_udp(cfg.io.ddcFolder, 'format', 'vbdr', 'port', port, 'board', false, 'verbose', false);
+assert(stats.nDatagrams == 2 && stats.nBytes == sum(lens));
+check_frame(rx, s, code);
+sender = fullfile(receiver_dir(), 'build', 'radar_stream_send');
+if ispc, sender = [sender '.exe']; end
+if exist(sender, 'file')
+    [status, msg] = system(sprintf('"%s" "%s" --format vbdr --port %d --no-board --quiet', ...
+                                   sender, cfg.io.ddcFolder, port));
+    assert(status == 0, '%s', msg);
+    check_frame(rx, s, code);
+end
+end
+
+function check_mixed_replay(rx, port, records)
+% A single run switches to the longer IQ datagram and then back. The
+% third record has no IF samples and must not reuse either prior spectrum.
+folder = tempname();
+mkdir(folder);
+cleaner = onCleanup(@() rmdir(folder, 's')); %#ok<NASGU>
+modes = [0 1 0];
+for k = 1:numel(modes)
+    s = records{modes(k)+1};
+    s.hdr.pulseNumber = k;
+    s.hdr.time_s = (k-1)*s.hdr.pri_s;
+    s.hdr.rfIndex = 20 + k;
+    s.hdr.prfNumber = 100 + k;
+    if k == 3, s.hdr = rmfield(s.hdr, 'spectrum'); end
+    save_ddc_file(folder, '-v6', s.hdr, s.I, s.Q);
+end
+for preload = [inf 0]
+    stats = replay_ddc_udp(folder, 'format', 'vbdr', 'port', port, 'board', false, ...
+                           'verbose', false, 'preloadMB', preload);
+    assert(stats.nPri == 3 && stats.nDatagrams == 6 && stats.nBytes == 2*(7836+2480) + 8964+1280);
+    for k = 1:numel(modes)
+        s = records{modes(k)+1};
+        [h, a, b, c] = udp_receive_pulse(rx, 'vbdr');
+        assert(h.mode == modes(k) && h.frameNumber == k && h.prfNumber == 100+k);
+        assert(h.codeIndex == s.hdr.codeIndex && h.rfIndex == 20+k);
+        if k == 3, s.hdr.spectrum(:) = 0; end
+        assert(isequal(a, s.I) && isequal(b, s.Q) && isequal(c, s.hdr.spectrum));
+    end
+end
+% A corrupt timestamp must fail before entering the real-time send loop.
+s = records{1};
+s.hdr.time_s = Inf;
+save_ddc_file(folder, '-v6', s.hdr, s.I, s.Q);
+must_fail(@() replay_ddc_udp(folder, 'format', 'vbdr', 'port', port, 'board', false, ...
+                           'verbose', false), 'finite start time');
+fprintf('  TVR mixed-mode DDC replay with full and partial preloading passed\n');
+end
+
+function check_frame(rx, s, code)
+[h, a, b, c] = udp_receive_pulse(rx, 'vbdr');
+assert(h.codeIndex == code && h.rfIndex == 28 && h.frameNumber == s.hdr.pulseNumber);
+assert(isequal(a, s.I) && isequal(b, s.Q) && isequal(c, s.hdr.spectrum));
+end
+
+function must_fail(f, pattern)
 try
-    setup_radar(cfg);
-    ok = check(false, [what ' (no error)']);
+    f();
 catch err
-    ok = check(~isempty(strfind(err.message, pattern)), [what ': ' err.message]);
+    assert(~isempty(strfind(err.message, pattern)), 'Unexpected error: %s', err.message);
+    return
 end
-end
-
-function ok = check(cond, what)
-ok = logical(cond);
-fprintf('  %-4s %s\n', ternary(ok, 'ok', 'FAIL'), what);
-end
-
-function s = ternary(cond, a, b)
-if cond, s = a; else, s = b; end
+error('Expected an error containing "%s".', pattern);
 end

@@ -42,7 +42,7 @@ if sys.dbf.enabled
     r{end+1} = {'W', sys.dbf.W};
 end
 r{end+1} = {'beamU', sys.dbf.beamU};
-r{end+1} = {'slcEnabled', double(sys.slc.enable)};   % sidelobe canceller (cfg.slc) after the DBF
+r{end+1} = {'slcEnabled', double(sys.slc.enable)};   % sidelobe canceller after pulse compression
 if sys.slc.enable
     r{end+1} = {'chSlc', sys.slc.ch - 1};             % auxiliary elements, 0-based (cfg.rx.nChannelsUsedSlc)
     r{end+1} = {'slcMethod', sys.slc.method};         % 0 QRD-SMI, 1 QRD-RLS, 2 NLMS
@@ -74,8 +74,8 @@ for i = 1:2
     r{end+1} = {[names{i} '_rxCount'], numel(wv.rxIdx)};
     r{end+1} = {[names{i} '_ddcFirst'], wv.ddcIdx(1) - 1};      % pulse compression input, 0-based (its
     r{end+1} = {[names{i} '_ddcCount'], numel(wv.ddcIdx)};      % samples outside the interval are zero)
-    if sys.slc.enable                                         % SLC training samples, 0-based (contiguous)
-        r{end+1} = {[names{i} '_slcTrainFirst'], wv.slcTrainIdx(1) - 1};
+    if sys.slc.enable                                         % compressed cells referred to the 0-based DDC record
+        r{end+1} = {[names{i} '_slcTrainFirst'], wv.rxIdx(1) - 1 + wv.slcTrainIdx(1) - 1};
         r{end+1} = {[names{i} '_slcTrainCount'], numel(wv.slcTrainIdx)};
     end
     r{end+1} = {[names{i} '_nTaps'], numel(wv.mfTaps)};

@@ -4,17 +4,17 @@ function ok = test_new_options()
 %   matched filter and Doppler outputs, and the same receiver configuration from
 %   MATLAB (export_receiver_config) and from the C program radar_export_config.
 %
-%   1) cfg.proc.cpiMode: 'auto' gives the beam dwell (114 pulses), 'manual' cfg.proc.cpiLength
+%   1) cfg.proc.cpiMode: 'auto' gives the beam dwell (96 pulses), 'manual' cfg.proc.cpiLength
 %      (and its FFT length), an unknown mode stops with a message
 %   2) cfg.mti.maxRange_m: a stationary echo before the limit is cancelled, one beyond it
 %      stays at zero Doppler; the noise floor is flat on both sides (own noise gain)
 %   3) cfg.wave.long.enable = false: the short-pulse window runs to cfg.rx.maxRange_m, a
 %      target at 50 km gives a short-pulse plot, there is no long-pulse plot
-%   4) cfg.wave.short.enable = false: a target at 12 km is not seen (blind range of the long
+%   4) cfg.wave.short.enable = false: a target at 6 km is not seen (blind range of the long
 %      pulse), one at 45 km gives a long-pulse plot, no short-pulse plot
-%   5) cfg.wave.short.fc_Hz = 165 MHz, cfg.wave.long.fc_Hz = 175 MHz: both targets (15 km,
-%      +380 m/s; 50 km, -400 m/s) with the radial velocity of their own carrier (within one
-%      Doppler bin; the wavelength of cfg.fc would be 3 - 4 bins off), the beams of the DBF
+%   5) cfg.wave.short.fc_Hz = 165 MHz, cfg.wave.long.fc_Hz = 175 MHz: both targets (6 km,
+%      +330 m/s; 50 km, -340 m/s) with the radial velocity of their own carrier (within one
+%      Doppler bin; the wavelength of cfg.fc would give a larger error), the beams of the DBF
 %      point to sind(el) * fc / fc_Hz
 %   6) cfg.io.saveMf / saveDoppler: one mf_<n>.mat per PRI and one doppler_<n>.mat per CPI
 %      update, with the sizes of the blocks ([] for a sub-pulse that is off)
@@ -24,7 +24,8 @@ function ok = test_new_options()
 %      Chebyshev window without density compensation), the channels used (4, 1), the Kaiser,
 %      Chebyshev, Taylor and Blackman-Harris windows of range and Doppler, the Doppler window 'blackman', a
 %      short pulse at 11 us with set receive-window starts and radar mode 2 (set windows), stagger
-%      pair 3 with codes 2 / 4 and a manual DDC record from 0 us, mode 2 with a manual record
+%      pair 3 with codes 2 / 4 and a manual DDC record from 0 us, mode 2 with a manual record,
+%      and both TVR modes with one baseband channel
 %   8) the noise floor of the PPI video (colour scale) stays within 0.5 dB while the antenna
 %      crosses a 45 deg sector whose rows are 95% clutter (the mountains)
 
@@ -43,7 +44,7 @@ base.io.outFolder = fullfile(root, 'output', 'test_new_options');
 %% 1) CPI length
 c = base;
 s = setup_radar(c);
-ok = check(s.cpi.length == 114 && strcmp(s.cpi.mode, 'auto'), sprintf('cpiMode auto: %d pulses', s.cpi.length)) && ok;
+ok = check(s.cpi.length == 96 && strcmp(s.cpi.mode, 'auto'), sprintf('cpiMode auto: %d pulses', s.cpi.length)) && ok;
 c.proc.cpiMode = 'manual';  c.proc.cpiLength = 64;
 s = setup_radar(c);
 ok = check(s.cpi.length == 64 && s.dop.nfft == 64, sprintf('cpiMode manual, cpiLength 64: %d pulses, FFT %d', ...
@@ -74,29 +75,32 @@ ok = check(wv.mtiCells < nR && eBefore < 10 && eBeyond > 50 && abs(10*log10(nBey
 %% 3) long pulse off
 c = base;
 c.wave.long.enable = false;
+c.wave.short.rxEnd_s = [];                         % extend the short window beyond TVR's 76 us
+c.rx.manualDdc = false;                            % end the record at the configured maximum range
 c.targets = make_target('A', 5, 50e3, 40, 3000, -150, 0);
 [plots, s] = run_case(c);
 onT = plots_near(plots, c.targets, c.ant.height_m, 300);
-ok = check(~s.wave.long.enable && s.wave.short.range_m(end) > 79e3 && any(onT & strcmp({plots.pulse}, 'short')) && ...
+ok = check(~s.wave.long.enable && abs(s.wave.short.range_m(end) - c.rx.maxRange_m) < 1e3 && ...
+           any(onT & strcmp({plots.pulse}, 'short')) && ...
            ~any(strcmp({plots.pulse}, 'long')), sprintf(['long pulse off: short pulse up to %.1f km, %d plot(s), ', ...
            '%d short-pulse plot(s) on the target at 50 km'], s.wave.short.range_m(end)/1e3, numel(plots), sum(onT))) && ok;
 
 %% 4) short pulse off
 c = base;
 c.wave.short.enable = false;
-c.targets = [make_target('N', 5, 12e3, 40, 1000, -150, 0), make_target('F', 5, 45e3, 60, 3000, 150, 0)];
+c.targets = [make_target('N', 5, 6e3, 40, 1000, -150, 0), make_target('F', 5, 45e3, 60, 3000, 150, 0)];
 [plots, s] = run_case(c);
 near = plots_near(plots, c.targets(1), c.ant.height_m, 300);
 far  = plots_near(plots, c.targets(2), c.ant.height_m, 300);
 ok = check(~any(near) && any(far & strcmp({plots.pulse}, 'long')) && ~any(strcmp({plots.pulse}, 'short')), ...
-           sprintf('short pulse off: %d plot(s), %d at 12 km (blind range), %d long-pulse plot(s) at 45 km', ...
+           sprintf('short pulse off: %d plot(s), %d at 6 km (blind range), %d long-pulse plot(s) at 45 km', ...
                    numel(plots), sum(near), sum(far))) && ok;
 
 %% 5) own carriers
 c = base;
 c.wave.short.fc_Hz = 165e6;
 c.wave.long.fc_Hz  = 175e6;
-c.targets = [make_target('S', 5, 15e3, 40, 1000, 380, 0), make_target('L', 5, 50e3, 60, 3000, -400, 0)];
+c.targets = [make_target('S', 5, 6e3, 40, 1000, 330, 0), make_target('L', 5, 50e3, 60, 3000, -340, 0)];
 c.io.saveMf = true;  c.io.mfFolder = fullfile(c.io.outFolder, 'mf');
 c.io.saveDoppler = true;  c.io.dopplerFolder = fullfile(c.io.outFolder, 'doppler');
 c.proc.updateEvery = 25;
@@ -171,10 +175,10 @@ if exist(c.io.dopplerFolder, 'dir'), rmdir(c.io.dopplerFolder, 's'); end
 s = setup_radar(c48);
 V = ppi_video_init(s, 80e3);
 rng(1);  lo = inf;  hi = -inf;
-for az = 60:0.036:300                                          % 1 ms PRI at 6 rpm
+for az = 60:s.ant.rate_dps * s.pri:300
     row = mean(-log(rand(48, V.nR)) * 500, 1);                 % 48 elements, noise power 500
     if az > 180 && az < 225, k = 1:floor(0.95*V.nR);  row(k) = row(k) * 1000; end
-    V = ppi_video_add_row(V, row, az, az / 36);
+    V = ppi_video_add_row(V, row, az, az / s.ant.rate_dps);
     if az > 150, lo = min(lo, V.noise_dB);  hi = max(hi, V.noise_dB); end
 end
 ok = check(abs(V.noise_dB - 10*log10(500)) < 0.5 && hi - lo < 0.5, sprintf(['PPI video noise floor %.1f dB (noise ', ...
@@ -185,6 +189,11 @@ exe = fullfile(receiver_dir(), 'build', 'radar_export_config');
 if ispc, exe = [exe '.exe']; end
 if exist(exe, 'file')
     cases = {'', {}
+             'cfg.udp.format = ''vbdr''; cfg.wave.short.codeIndex = 4; cfg.wave.long.codeIndex = 4; cfg.wave.short.fc_Hz = 178e6; cfg.wave.long.fc_Hz = 178e6;', ...
+                 {'udp.format', 'vbdr'; 'wave.short.codeIndex', 4; 'wave.long.codeIndex', 4; ...
+                  'wave.short.fc_Hz', 178e6; 'wave.long.fc_Hz', 178e6}
+             'cfg.modes.active = 1; cfg = apply_radar_mode(cfg); cfg.udp.format = ''vbdr''; cfg.board.operationMode = 0;', ...
+                 {'modes.active', 1; 'udp.format', 'vbdr'; 'board.operationMode', 0}
              'cfg.proc.cpiMode = ''manual''; cfg.proc.cpiLength = 64;', {'proc.cpiMode', 'manual'; 'proc.cpiLength', 64}
              'cfg.mti.maxRange_m = 50e3;', {'mti.maxRange_m', 50e3}
              'cfg.wave.long.enable = false;', {'wave.long.enable', false}
@@ -196,9 +205,9 @@ if exist(exe, 'file')
              'cfg.wave.short.tTx_s = 11e-6; cfg.wave.short.rxStart_s = 40e-6; cfg.wave.long.rxStart_s = 360e-6;', ...
                  {'wave.short.tTx_s', 11e-6; 'wave.short.rxStart_s', 40e-6; 'wave.long.rxStart_s', 360e-6}
              'cfg.modes.active = 2; cfg = apply_radar_mode(cfg);', {'modes.active', 2}
-             'cfg.prf.mode = ''staggered''; cfg.prf.staggerSet = 3; cfg.wave.short.codeIndex = 2; cfg.wave.long.codeIndex = 4; cfg.rx.manualDdc = true; cfg.rx.nDdc = 1800; cfg.rx.ddcT0_s = 0;', ...
+             'cfg.prf.mode = ''staggered''; cfg.prf.staggerSet = 3; cfg.wave.short.codeIndex = 2; cfg.wave.long.codeIndex = 4; cfg.rx.manualDdc = true; cfg.rx.nDdc = 1820; cfg.rx.ddcT0_s = 0;', ...
                  {'prf.mode', 'staggered'; 'prf.staggerSet', 3; 'wave.short.codeIndex', 2; 'wave.long.codeIndex', 4; ...
-                  'rx.manualDdc', true; 'rx.nDdc', 1800; 'rx.ddcT0_s', 0}
+                  'rx.manualDdc', true; 'rx.nDdc', 1820; 'rx.ddcT0_s', 0}
              'cfg.modes.active = 2; cfg = apply_radar_mode(cfg); cfg.rx.manualDdc = true; cfg.rx.nDdc = 3560; cfg.rx.ddcT0_s = 5e-6;', ...
                  {'modes.active', 2; 'rx.manualDdc', true; 'rx.nDdc', 3560; 'rx.ddcT0_s', 5e-6}
              'cfg.cfar.type = ''ce'';', {'cfar.type', 'ce'}
@@ -213,9 +222,9 @@ if exist(exe, 'file')
                  {'rx.nChannelsUsedDbf', 1:4; 'proc.dopplerWindow', 'kaiser'; 'proc.dopplerWindowBeta', 4}
              'cfg.rx.nChannelsUsedDbf = 1; cfg.proc.dopplerWindow = ''chebyshev''; cfg.proc.dopplerWindowSll_dB = -60;', ...
                  {'rx.nChannelsUsedDbf', 1; 'proc.dopplerWindow', 'chebyshev'; 'proc.dopplerWindowSll_dB', -60}
-             'cfg.rx.nChannelsUsedDbf = [2 5 9 20 33]; cfg.rx.nChannelsUsedSlc = [1 40 48]; cfg.slc.enable = true; cfg.slc.algorithm = ''qrd-rls''; cfg.slc.trainRange_m.short = [15e3 20e3]; cfg.jammer.enable = true;', ...
+             'cfg.rx.nChannelsUsedDbf = [2 5 9 20 33]; cfg.rx.nChannelsUsedSlc = [1 40 48]; cfg.slc.enable = true; cfg.slc.algorithm = ''qrd-rls''; cfg.slc.trainRange_m.short = [5e3 7e3]; cfg.jammer.enable = true;', ...
                  {'rx.nChannelsUsedDbf', [2 5 9 20 33]; 'rx.nChannelsUsedSlc', [1 40 48]; 'slc.enable', true; ...
-                  'slc.algorithm', 'qrd-rls'; 'slc.trainRange_m.short', [15e3 20e3]; 'jammer.enable', true}
+                  'slc.algorithm', 'qrd-rls'; 'slc.trainRange_m.short', [5e3 7e3]; 'jammer.enable', true}
              'cfg.rx.nChannelsUsedDbf = 7; cfg.rx.nChannelsUsedSlc = [3 4]; cfg.slc.enable = true; cfg.slc.algorithm = ''nlms''; cfg.slc.nlmsMu = 0.3; cfg.slc.trainCells = 50;', ...
                  {'rx.nChannelsUsedDbf', 7; 'rx.nChannelsUsedSlc', [3 4]; 'slc.enable', true; 'slc.algorithm', 'nlms'; ...
                   'slc.nlmsMu', 0.3; 'slc.trainCells', 50}

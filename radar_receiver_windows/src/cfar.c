@@ -188,7 +188,7 @@ static void range_box_sums(const float *x, float *yO, float *yG, int nR, int o0,
     const int width[2] = { wO, wG }, start[2] = { 0, hO - hG };
     float *out[2] = { yO, yG };
     for (int w = 0; w < 2; w++) {
-        const float *t[6];                              /* the terms, largest first */
+        const float *t[6] = {part[0]};                  /* the terms, largest first */
         int nt = 0, off = start[w];
         for (int k = top; k >= 0; k--) {
             if (!(width[w] & (1 << k))) continue;

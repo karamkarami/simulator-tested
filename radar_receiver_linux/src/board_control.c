@@ -7,7 +7,7 @@
  * Every setting is written ("CNTL W"), then read ("CNTL R"): it is confirmed when the read gives
  * the written value. Only confirmed settings are kept for a mode; a mode chosen again gets its
  * kept settings (or the defaults of its mode file) sent again. The rotation speed goes to the
- * board only with cfg.board.sendRpm (address 0x32, the simulator); else only the receiver uses it.
+ * RDDC simulator only with cfg.board.sendRpm. TVR has no RPM, STC or gain registers.
  * README "VBDR stream and board control".
  */
 #if defined(_WIN32)
@@ -101,20 +101,24 @@ static void publish(BoardControl *bc, int busy, int mode, const ModeSettings *cu
     bc->st.busy = busy || bc->qCount > 0;
     if (mode >= 0) bc->st.mode = mode;
     if (cur) bc->st.cur = *cur;
-    if (opMode > 0) bc->st.opMode = opMode;
+    if (opMode >= 0) bc->st.opMode = opMode;
     snprintf(bc->st.status, sizeof bc->st.status, "%s", bc->status);
     bc->st.level = bc->level;
     mutex_unlock(&bc->mu);
 }
 
-static int item_applies(const ModeInfo *m, int sendRpm, int item)
+static int item_applies(const BoardInfo *bi, const ModeInfo *m, int item)
 {
+    if (bi->tvr)
+        return item == BOARD_MODE || item == BOARD_CODE || item == BOARD_RF ||
+               item == BOARD_STAGGER || item == BOARD_OPMODE;
     switch (item) {
+    case BOARD_RF:      return 0;
     case BOARD_CODE:    return m->nCodes > 0;
     case BOARD_F1:      return m->enable[PULSE_SHORT];
     case BOARD_F2:      return m->enable[PULSE_LONG];
     case BOARD_STAGGER: return m->staggered;
-    case BOARD_RPM:     return sendRpm;
+    case BOARD_RPM:     return bi->sendRpm;
     case BOARD_EXT_TRIG: return 0;
     default:            return 1;
     }
@@ -125,10 +129,11 @@ static int item_value(const BoardControl *bc, int mode, const ModeSettings *s, i
 {
     switch (item) {
     case BOARD_MODE:    return mode;
-    case BOARD_CODE:    return s->code;
+    case BOARD_CODE:    return bc->bi.tvr && s->code ? s->code - 1 : s->code;
+    case BOARD_RF:      return (s->f1_MHz ? s->f1_MHz : s->f2_MHz) - 150;
     case BOARD_F1:      return s->f1_MHz - bc->bi.fcMin_MHz;
     case BOARD_F2:      return s->f2_MHz - bc->bi.fcMin_MHz;
-    case BOARD_STAGGER: return s->stagger;
+    case BOARD_STAGGER: return bc->bi.tvr && s->stagger ? s->stagger - 1 : s->stagger;
     case BOARD_OPMODE:  return opMode;
     case BOARD_RPM:     return (int)lround(s->rpm);
     default:
@@ -142,6 +147,10 @@ static void set_item(ModeSettings *s, int item, double v)
 {
     switch (item) {
     case BOARD_CODE:    s->code = (int)v; break;
+    case BOARD_RF:
+        if (s->f1_MHz) s->f1_MHz = (int)v;
+        if (s->f2_MHz) s->f2_MHz = (int)v;
+        break;
     case BOARD_F1:      s->f1_MHz = (int)v; break;
     case BOARD_F2:      s->f2_MHz = (int)v; break;
     case BOARD_STAGGER: s->stagger = (int)v; break;
@@ -170,29 +179,27 @@ static void copy_aux_settings(ModeSettings *dest, const ModeSettings *src)
 static int processing_item(int item)
 {
     return item == BOARD_MODE || item == BOARD_CODE || item == BOARD_F1 || item == BOARD_F2 || item == BOARD_STAGGER ||
-           item == BOARD_RPM;
+           item == BOARD_RF || item == BOARD_RPM;
 }
 
 /* Text of the value of an item (GUI units). */
-static void value_text(const ModeSettings *s, int mode, int opMode, int item, char *buf, size_t len)
+static void value_text(const BoardControl *bc, const ModeSettings *s, int mode, int opMode, int item, char *buf, size_t len)
 {
     switch (item) {
     case BOARD_MODE:   snprintf(buf, len, "%d", mode); break;
+    case BOARD_RF:     snprintf(buf, len, "%d MHz", s->f1_MHz ? s->f1_MHz : s->f2_MHz); break;
     case BOARD_F1:     snprintf(buf, len, "%d MHz", s->f1_MHz); break;
     case BOARD_F2:     snprintf(buf, len, "%d MHz", s->f2_MHz); break;
     case BOARD_OPMODE: snprintf(buf, len, "%d", opMode); break;
     case BOARD_RPM:    snprintf(buf, len, "%g rpm", s->rpm); break;
-    default: {
-        ModeSettings t = *s;
-        snprintf(buf, len, "%d", item_value(NULL, mode, &t, opMode, item));
-    }
+    default: snprintf(buf, len, "%d", item_value(bc, mode, s, opMode, item));
     }
 }
 
 /* Write, then read back. 1 confirmed, 0 no answer, 2 the board holds another value (*got), -1 socket error. */
 static int send_item(BoardControl *bc, int item, int value, int *got)
 {
-    if (item == BOARD_RPM && !bc->bi.sendRpm) return 1;           /* only the receiver uses it */
+    if (item == BOARD_RPM && (bc->bi.tvr || !bc->bi.sendRpm)) return 1;           /* only the receiver uses it */
     const int addr = board_item_address(item);
     uint32_t r = 0;
     int k = board_link_exchange(bc->link, 1, addr, value, bc->bi.timeout_s, bc->bi.retries, &r);
@@ -249,6 +256,11 @@ static void send_mode(BoardControl *bc, int mode, ModeSettings s, int withMode, 
 {
     const ModeInfo *m = board_mode_info(&bc->bi, mode);
     const int oldMode = bc->st.mode;
+    char err[256];
+    if (bc->bi.tvr && !board_settings_valid(&bc->bi, mode, &s, err, sizeof err)) {
+        say(bc, 2, "%s", err);
+        return;
+    }
     int got = 0, r;
     if (withMode) {
         r = send_item(bc, BOARD_MODE, mode, &got);
@@ -262,12 +274,16 @@ static void send_mode(BoardControl *bc, int mode, ModeSettings s, int withMode, 
     copy_aux_settings(&kept, mode == oldMode ? &bc->st.cur : &m->defaults);
     int nFail = 0;
     for (int item = BOARD_CODE; item < BOARD_EXT_TRIG; item++) {
-        if (item == BOARD_OPMODE || !item_applies(m, 1, item)) continue;
+        if (item == BOARD_OPMODE || !item_applies(&bc->bi, m, item)) continue;
         r = send_item(bc, item, item_value(bc, mode, &s, 0, item), &got);
         const int options = aux_option_count(m, item);
         if ((r == 1 || r == 2) && got >= 1 && got <= options) set_item(&kept, item, got);
         if (r == 1) continue;
         report_failure(bc, item, r, got);
+        if (bc->bi.tvr) {
+            say(bc, 2, "TVR settings unconfirmed. The receiver keeps its previous configuration.");
+            return;
+        }
         if (options < 0)
             set_item(&kept, item, item == BOARD_RPM ? m->defaults.rpm : item_value(bc, mode, &m->defaults, 0, item) +
                                                             (item == BOARD_F1 || item == BOARD_F2 ? bc->bi.fcMin_MHz : 0));
@@ -281,9 +297,13 @@ static void send_mode(BoardControl *bc, int mode, ModeSettings s, int withMode, 
     if (mode != oldMode) note(bc, "Radar Settings: radar mode %d -> %d (%s)", oldMode, mode, why);
     else note(bc, "Radar Settings: mode %d %s", mode, why);
     char t[256];
-    snprintf(t, sizeof t, "mode %d: code %d, stagger %d, %g rpm, F1 %d MHz, F2 %d MHz, STC %d %d %d %d, gain %d %d %d %d", mode,
-             s.code, s.stagger, s.rpm, s.f1_MHz, s.f2_MHz, s.stc[0], s.stc[1], s.stc[2], s.stc[3], s.gain[0], s.gain[1],
-             s.gain[2], s.gain[3]);
+    if (bc->bi.tvr)
+        snprintf(t, sizeof t, "TVR mode %d: code index %d, PRT index %d, RF %d MHz, %g rpm (local)", mode,
+                 item_value(bc, mode, &s, 0, BOARD_CODE), item_value(bc, mode, &s, 0, BOARD_STAGGER), s.f2_MHz, s.rpm);
+    else
+        snprintf(t, sizeof t, "mode %d: code %d, stagger %d, %g rpm, F1 %d MHz, F2 %d MHz, STC %d %d %d %d, gain %d %d %d %d", mode,
+                 s.code, s.stagger, s.rpm, s.f1_MHz, s.f2_MHz, s.stc[0], s.stc[1], s.stc[2], s.stc[3], s.gain[0], s.gain[1],
+                 s.gain[2], s.gain[3]);
     note(bc, "Radar Settings: %s", t);
     if (!nFail) say(bc, 0, "%s: radar mode %d %s set", why, mode, mode != oldMode ? "and its settings" : "settings");
     publish(bc, 1, mode, &s, -1);
@@ -308,7 +328,7 @@ static void do_set(BoardControl *bc, int item, double value)
     }
     ModeSettings s = bc->st.cur;
     char before[48], after[48];
-    value_text(&s, mode, opMode, item, before, sizeof before);
+    value_text(bc, &s, mode, opMode, item, before, sizeof before);
     int newOp = opMode;
     if (item == BOARD_OPMODE) newOp = (int)value;
     else set_item(&s, item, value);
@@ -317,11 +337,12 @@ static void do_set(BoardControl *bc, int item, double value)
         say(bc, 2, "%s", err);
         return;
     }
-    if (item == BOARD_OPMODE && (newOp < 1 || newOp > bc->bi.nOperationModes)) {
-        say(bc, 2, "Operation Mode %d is outside 1 ... %d", newOp, bc->bi.nOperationModes);
+    const int minOp = bc->bi.tvr ? 0 : 1, maxOp = bc->bi.tvr ? 1 : bc->bi.nOperationModes;
+    if (item == BOARD_OPMODE && (newOp < minOp || newOp > maxOp)) {
+        say(bc, 2, "Operation Mode %d is outside %d ... %d", newOp, minOp, maxOp);
         return;
     }
-    value_text(&s, mode, newOp, item, after, sizeof after);
+    value_text(bc, &s, mode, newOp, item, after, sizeof after);
     int got = 0;
     const int r = send_item(bc, item, item_value(bc, mode, &s, newOp, item), &got);
     if (r != 1) {
@@ -334,7 +355,7 @@ static void do_set(BoardControl *bc, int item, double value)
         bc->have[mode & 7] = 1;
     }
     say(bc, 0, "%s = %s set%s", board_item_name(item), after,
-        item == BOARD_RPM && !bc->bi.sendRpm ? " (receiver only)" : "");
+        item == BOARD_RPM && (bc->bi.tvr || !bc->bi.sendRpm) ? " (receiver only)" : "");
     note(bc, "Radar Settings: %s %s -> %s (mode %d)", board_item_name(item), before, after, mode);
     publish(bc, 1, mode, &s, newOp);
 }
@@ -392,7 +413,7 @@ static void do_check(BoardControl *bc)
     int nDiff = 0, nRead = 0;
     char diff[1024] = "";
     for (int item = BOARD_MODE; item < BOARD_EXT_TRIG; item++) {
-        if (!m || !item_applies(m, bc->bi.sendRpm, item)) continue;
+        if (!m || !item_applies(&bc->bi, m, item)) continue;
         uint32_t r = 0;
         const int k = board_link_exchange(bc->link, 0, board_item_address(item), 0, bc->bi.timeout_s, bc->bi.retries, &r);
         if (k != 1) {
@@ -464,12 +485,13 @@ static void do_import(BoardControl *bc, const char *path)
         say(bc, 2, "import: %s is not a settings file (variables settings [n x 14], operationMode)", path);
         return;
     }
-    const int nOp = (int)op->re[0];
-    if (op->re[0] != nOp || nOp < 1 || nOp > bc->bi.nOperationModes) {
+    const int minOp = bc->bi.tvr ? 0 : 1, maxOp = bc->bi.tvr ? 1 : bc->bi.nOperationModes;
+    if (!(op->re[0] >= minOp && op->re[0] <= maxOp && op->re[0] == floor(op->re[0]))) {
+        say(bc, 2, "import rejected: Operation Mode %g is outside %d ... %d", op->re[0], minOp, maxOp);
         mat_free(&mf);
-        say(bc, 2, "import rejected: Operation Mode %g is outside 1 ... %d", op->re[0], bc->bi.nOperationModes);
         return;
     }
+    const int nOp = (int)op->re[0];
     int have[8] = { 0 };
     ModeSettings mem[8];
     const size_t n = set->numel ? set->rows : 0;
@@ -607,7 +629,15 @@ const BoardInfo *board_control_info(const BoardControl *bc)
 int board_control_request(BoardControl *bc, int kind, int item, double value, const char *path)
 {
     if (!bc) return -1;
-    if (kind == BOARD_REQ_SET && (item == BOARD_F1 || item == BOARD_F2) &&
+    if (kind == BOARD_REQ_SET && (item < 0 || item >= BOARD_N_ITEMS || !isfinite(value))) return -2;
+    if (bc->bi.tvr) {
+        if (kind == BOARD_REQ_SET_AUX ||
+            (kind == BOARD_REQ_SET && item != BOARD_RPM && !item_applies(&bc->bi, NULL, item))) return -2;
+        if (kind == BOARD_REQ_SET && item != BOARD_RPM &&
+            (value < 0 || value > 255 || value != floor(value))) return -2;
+        if (kind == BOARD_REQ_SET && item == BOARD_RF && (value < 150 || value > 200)) return -2;
+    } else if (kind == BOARD_REQ_SET && item == BOARD_RF) return -2;
+    if (kind == BOARD_REQ_SET && (item == BOARD_F1 || item == BOARD_F2 || item == BOARD_RF) &&
         (value < bc->bi.fcMin_MHz || value > bc->bi.fcMax_MHz)) return -2;   /* outside [fcMin, fcMax] */
     mutex_lock(&bc->mu);
     if (bc->qCount == QUEUE) { mutex_unlock(&bc->mu); return -1; }

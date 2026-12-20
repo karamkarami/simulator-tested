@@ -39,9 +39,8 @@ cfg.files.dbf     = fullfile(root, 'inputs', 'dbf_matrix.mat');      % elevation
 
 %% Radar site and antenna
 cfg.fc            = 170e6; % center frequency [Hz] (VHF; wavelength 1.76 m)
-cfg.fcMin_Hz      = 150e6; % carrier range of the VBDR board [Hz]: the commands F1 (short pulse) and F2
-cfg.fcMax_Hz      = 200e6; % (long pulse) set the carrier fcMin_Hz + 0 ... 255 MHz in steps of 1 MHz;
-                           % with cfg.udp.format = 'vbdr' the carriers of the modes must be whole MHz in this range
+cfg.fcMin_Hz      = 150e6; % TVR RF index 0 ... 50 selects 150 ... 200 MHz in 1 MHz steps
+cfg.fcMax_Hz      = 200e6; % both pulses share the same RF register
 cfg.ant.nElements = 48;   % receive elements in elevation (1 = single antenna, beamforming disabled)
 cfg.rx.nChannelsUsedDbf = [];  % elements (numbers 1 ... cfg.ant.nElements) the DBF combines into the beams
                                % ([] = all; one element = no DBF, a single beam). The DBF uses the columns of
@@ -50,8 +49,7 @@ cfg.rx.nChannelsUsedDbf = [];  % elements (numbers 1 ... cfg.ant.nElements) the 
                                % DDC output (simulator, files, UDP stream, logs) keeps all elements
 cfg.rx.nChannelsUsedSlc = [];  % auxiliary elements of the sidelobe canceller (cfg.slc; numbers 1 ...
                                % cfg.ant.nElements, none of them in nChannelsUsedDbf; [] = none). With
-                               % cfg.udp.format = 'vbdr' the stream has 4 channels: all numbers of both
-                               % lists are 1 ... 4 then
+                               % TVR use element 1 alone for DBF, with no auxiliaries.
 cfg.ant.elementSpacing_lambda = 0.66;  % element spacing in elevation [wavelengths]
 % (azimuth: fixed 4.1 deg beam of every element; patterns come from the antenna file)
 cfg.ant.height_m  = 6;    % antenna height above the ground [m]
@@ -71,11 +69,11 @@ cfg.rx.txIsolation_dB  = 40;     % transmitter-to-receiver isolation (leakage wh
 cfg.rx.addThermalNoise = true;   % false only for debugging / SNR measurements
 cfg.rx.addLeakage      = true;   % false only for debugging / SNR measurements
 
-%% Sidelobe canceller (SLC): after the DBF, before the pulse compression
+%% Sidelobe canceller (SLC): after pulse compression, before MTI
 % Every beam of the DBF (the main channel; the element itself without DBF) gets the auxiliary
 % elements cfg.rx.nChannelsUsedSlc subtracted with adaptive weights: y_b = beam_b - w_b' * x_aux.
-% The weights of each beam and sub-pulse are estimated in every PRI from training samples of its
-% receive window (only noise and interference expected there) and applied to the whole window:
+% Both the beams and auxiliary channels use the same pulse compression filter. Weights are fitted
+% on compressed range cells (only noise and interference expected) and applied to the full profile:
 %   'qrd-smi'  sample matrix inversion by a QR decomposition of the training samples of this PRI,
 %              with diagonal loading smiLoading_dB above the noise power of an auxiliary element
 %   'qrd-rls'  recursive least squares (QR decomposition, Givens rotations) over the training samples,
@@ -87,13 +85,13 @@ cfg.rx.addLeakage      = true;   % false only for debugging / SNR measurements
 % elements receive (with the full gain of an element), which the MTI and Doppler processing then
 % cannot cancel (false plots over the clutter). A longer memory follows a jammer more slowly while
 % the antenna turns past it.
-% Training samples: the last trainCells samples of each receive window (far range: no clutter), or
+% Training samples: the last trainCells compressed range cells of each sub-pulse, or
 % the samples of the range interval trainRange_m.<pulse> = [r1 r2] [m] when it is set (e.g. for the
 % short pulse, whose window may end inside the clutter). A strong target in the training samples
 % is partly cancelled too.
 cfg.slc.enable        = false;      % sidelobe canceller on (needs cfg.rx.nChannelsUsedSlc)
 cfg.slc.algorithm     = 'qrd-smi';  % weights: 'qrd-smi', 'qrd-rls' or 'nlms'
-cfg.slc.trainCells    = 128;        % training samples at the end of each receive window
+cfg.slc.trainCells    = 128;        % training cells at the end of each compressed range profile
 cfg.slc.trainRange_m.short = [];    % [r1 r2] training interval of the short pulse [m] ([] = trainCells)
 cfg.slc.trainRange_m.long  = [];    % the same for the long pulse
 cfg.slc.smiLoading_dB = 6;          % 'qrd-smi': diagonal loading above the noise of an auxiliary element
@@ -109,7 +107,7 @@ cfg.slc.nlmsMu        = 0.02;       % 'nlms': step size (0 < mu < 2; larger: fas
                                     % fluctuate more and bring clutter of the auxiliary elements in)
 cfg.slc.nlmsLoading_dB = 6;         % 'nlms': leak of the weights above the noise (as smiLoading_dB) [dB]
                                     % (-Inf: none)
-cfg.slc.nlmsEps       = 1;          % 'nlms': regularisation of the normalisation [LSB^2 of the DDC output]
+cfg.slc.nlmsEps       = 1;          % 'nlms': regularisation in compressed auxiliary signal power units
 cfg.slc.weightMemory_pri = 50;      % weights applied: their mean over about this many PRIs (two exponential
                                     % means of half of it; 1 = the weights of every PRI; 50 PRIs = 1.8 deg of
                                     % antenna turn at 6 rpm and 1 kHz)
@@ -158,12 +156,12 @@ cfg.adc.overloadWarn     = 0.01;   % warn when more than this fraction of the re
 % of them (cfg.modes.active), at most 8 modes 0 ... 7. A mode with one sub-pulse per PRI (only
 % the short or only the long pulse) switches the other one off in its file
 % (cfg.wave.<pulse>.enable = false).
-%   mode 0 'medium_mode'      both sub-pulses phase codes (P4, mismatch filters), fixed PRF 1 kHz
-%   mode 1 'lfm_mode'         both sub-pulses LFM (Taylor-windowed matched filter), fixed PRF 1 kHz
+%   mode 0 'medium_mode'      TVR dual P4 codes, 13 and 58 us, PRI 1185 us
+%   mode 1 'lfm_mode'         TVR single LFM pulse, 71 us, PRI 1185 us
 %   mode 2 'long_range_mode'  example of set transmit times and receive windows: short pulse at
 %                             11 us (received 40 ... 248 us), long pulse of 125 us at 321 us
 %                             (received 533 ... 1780 us, to 200 km), LFM, PRI 1.8 ms
-%   modes 3 ... 7             not yet defined (the settings of mode 1): edit their files
+%   modes 3 ... 7             original dual LFM settings: edit their files
 % radar_config_mode_0.m explains every setting. apply_radar_mode.m (called
 % below) runs the mode file of cfg.modes.active.
 % Another mode in a script: set cfg.modes.active and call
@@ -287,7 +285,7 @@ cfg.io.rawFolder = fullfile(root, 'output', 'raw_pulses');  % -> pulse_<n>.mat (
 cfg.io.saveDdc   = false;                                   % DDC output: one .mat file per PRI
 cfg.io.ddcFolder = fullfile(root, 'output', 'ddc_pulses');  % -> ddc_<n>.mat (I, Q, hdr); replay_ddc_udp.m
                                                             %    sends these files with the PRI timing
-cfg.io.saveMf    = false;                                   % matched filter output: one .mat file per PRI
+cfg.io.saveMf    = false;                                   % pulse compression before SLC: one .mat file per PRI
 cfg.io.mfFolder  = fullfile(root, 'output', 'mf_pulses');   % -> mf_<n>.mat (short, long: complex single
                                                             %    [nBeams x nRange], their range axes, hdr)
 cfg.io.saveDoppler = false;                                 % Doppler processing output: one .mat file per PRI
@@ -298,13 +296,11 @@ cfg.io.dopplerFolder = fullfile(root, 'output', 'doppler_pulses');  % with a CPI
 cfg.io.matFormat = '-v6';                                   % '-v6' fast/uncompressed, '-v7' compressed
 
 cfg.udp.enable       = false;        % stream the DDC output of every PRI over Ethernet/UDP
-cfg.udp.format       = 'rddc';       % packet format of the DDC stream: 'rddc' (64-byte header in every datagram,
-                                     % all elements; README "Raw data, DDC files and UDP format") or 'vbdr' (the
-                                     % VBDR board: one stream of N packets with a 28-byte label per PRI, the 4
-                                     % channels CH1 (main) and CH2 ... CH4 (J1 ... J3); payload and N per mode:
-                                     % cfg.udp.vbdr of the mode file; README "VBDR stream and board control")
+cfg.udp.format       = 'rddc';       % 'rddc': all elements. 'vbdr': TVR modes 0/1, one IQ channel
+                                     % and one real IF channel. DBF defaults to element 1.
+cfg.udp.vbdr.port    = 7121;          % two TVR datagrams per PRI, each with an 80-byte header
 cfg.udp.host         = '127.0.0.1';  % receiver PC (destination of the DDC stream)
-cfg.udp.port         = 50000;        % its data port
+cfg.udp.port         = 50000;        % RDDC data port
 cfg.udp.payloadBytes = 1400;         % 'rddc': DDC data bytes per datagram (int16 I/Q; + 64-byte header fits a 1500-byte
                                      % Ethernet MTU; use up to 65400 with jumbo frames / localhost)
 
@@ -321,8 +317,8 @@ cfg.board.timeout_s = 0.5;           % wait this long for an answer ...
 cfg.board.retries   = 1;             % ... and send a command this many times more without one
 cfg.board.sendRpm   = false;         % true: the rotation speed of the PPI also goes to the board (address
                                      % 0x32; only the simulator knows it), false: only the receiver uses it
-cfg.board.nOperationModes = 4;       % options of the Operation Mode (address 0x28): 1 ... nOperationModes
-cfg.board.operationMode   = 1;       % Operation Mode at the start (one value for all radar modes)
+cfg.board.nOperationModes = 4;       % RDDC only: 1 ... nOperationModes
+cfg.board.operationMode   = 1;       % TVR 0x28: 0 = operational, 1 = simulation
 
 %% Console output
 % Printing every plot can take longer than the processing when a low CFAR
@@ -343,11 +339,10 @@ cfg.display.showMode          = 'plots';  % PPI shows 'plots' (after the plot ex
                                           % DDC output of the elements averaged non-coherently, receive
                                           % intervals of both sub-pulses joined, colour = power; also in
                                           % the panel; the elements of cfg.rx.nChannelsUsedDbf), 'dbf'
-                                          % (DBF output of the selected beam, before the SLC; only with
-                                          % DBF), 'slc' (SLC output of the selected beam; only with
-                                          % cfg.slc.enable) or 'mf' (pulse compression output of the
-                                          % selected beam)
-cfg.display.beam              = 1;        % beam after the DBF shown by 'dbf', 'slc', 'mf' and the range-Doppler
+                                          % (DBF output, only with DBF), 'mf' (pulse compression output
+                                          % before SLC) or 'slc' (compressed beam after cancellation,
+                                          % only with cfg.slc.enable)
+cfg.display.beam              = 1;        % beam after the DBF shown by 'dbf', 'mf', 'slc' and the range-Doppler
                                           % tab (also in the panel: Beam)
 cfg.display.tab               = 'ppi';    % tab at the start: 'ppi', or 'rd' (range-Doppler map of the
                                           % selected beam next to a small PPI). The map and the plot below

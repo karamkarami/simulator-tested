@@ -33,6 +33,7 @@
 
 #include "mat_file.h"
 #include "mfile.h"
+#include "../src/vbdr.h"
 
 #include <math.h>
 #include <setjmp.h>
@@ -128,7 +129,7 @@ static int num_list(const char *path, double *out, int maxN)
 }
 
 /* Element numbers cfg.rx.<f> (1-based in the file): distinct whole numbers 1 ... nCh, 0-based into ch
- * ([] or missing: the default list, none for def < 0, all for def = 0). Returns the count. */
+ * ([] or missing: the default list, none for def < 0, all for def = 0, first for def = 1). Returns the count. */
 static int channel_list(const char *f, int nCh, int def, int *ch)
 {
     char path[64];
@@ -138,6 +139,7 @@ static int channel_list(const char *f, int nCh, int def, int *ch)
     if (n == 0) {
         free(v);
         if (def < 0) return 0;
+        if (def == 1) { ch[0] = 0; return 1; }
         for (int k = 0; k < nCh; k++) ch[k] = k;
         return nCh;
     }
@@ -1358,36 +1360,42 @@ static void board_four(const char *path, const double *max, double *out, double 
     }
 }
 
-/* Checks of the VBDR stream (cfg.udp.format, cfg.udp.vbdr) and of the board settings (cfg.board,
- * cfg.fcMin_Hz / fcMax_Hz) as vbdr_setup.m. Returns 1 for the format 'vbdr', 0 for 'rddc'. */
-static int vbdr_check(int nDdc, const int *chUsed, int nChUsed, const Wave *wv)
+static int udp_format(void)
 {
-    int isVbdr = 0;
-    if (has("udp.format") && !empty("udp.format")) {
-        const char *f = str("udp.format");
-        if (same_text(f, "vbdr")) isVbdr = 1;
-        else if (!same_text(f, "rddc")) fail("cfg.udp.format must be 'rddc' or 'vbdr'.");
-    }
-    const double payload = has("udp.vbdr.payloadBytes") && !empty("udp.vbdr.payloadBytes") ? num("udp.vbdr.payloadBytes") : 1400;
-    if (!(payload == floor(payload) && payload >= 2 && payload <= 65479))
-        fail("cfg.udp.vbdr.payloadBytes must be a whole number 2 ... 65479 (bytes per packet after the 28-byte label).");
-    const double halfBytes = 64.0 + 8.0 * nDdc, nPk = 2 * ceil(halfBytes / payload);
-    if (isVbdr && has("udp.vbdr.nPackets") && !empty("udp.vbdr.nPackets") && num("udp.vbdr.nPackets") != nPk)
-        fail("cfg.udp.vbdr.nPackets = %g does not fit the DDC record of the mode: %d samples per PRI give 2 x %.0f bytes, "
-             "%.0f packets of %.0f bytes (2*ceil((64 + 8*nDdc)/payloadBytes)); set nPackets = %.0f (or [] = computed).",
-             num("udp.vbdr.nPackets"), nDdc, halfBytes, nPk, payload, nPk);
-    if (nPk > 65535) fail("cfg.udp.vbdr.payloadBytes = %.0f gives %.0f packets per stream: use a larger payload.", payload, nPk);
+    if (!has("udp.format") || empty("udp.format") || same_text(str("udp.format"), "rddc")) return 0;
+    if (same_text(str("udp.format"), "vbdr")) return 1;
+    fail("cfg.udp.format must be 'rddc' or 'vbdr'.");
+    return 0;
+}
+
+/* Same timing and register checks as vbdr_setup.m. TVR carries one complex
+ * channel, with a separate real IF signal that never enters the DBF. */
+static void board_check(int isVbdr, int mode, const Wave *wv, int nDdc, double t0,
+                        double fs, double fsOut, double minPri, int staggerSet)
+{
     const double fMin = num_or("fcMin_Hz", 150e6), fMax = num_or("fcMax_Hz", 200e6);
     if (!(fMin > 0) || !(fMax >= fMin) || fmod(fMin, 1e6) != 0 || fmod(fMax, 1e6) != 0 || fMax - fMin > 255e6)
         fail("cfg.fcMin_Hz and cfg.fcMax_Hz must be whole MHz, fcMin_Hz <= fcMax_Hz <= fcMin_Hz + 255 MHz "
              "(the F1 / F2 registers hold carrier - fcMin in MHz, one byte).");
-    static const char *names[2] = { "short", "long" }, *regs[2] = { "F1", "F2" };
-    for (int i = 0; i < 2 && isVbdr; i++) {
-        const double fc = wv[i].fc_Hz;
-        if (wv[i].enable && !(fmod(fc, 1e6) == 0 && fc >= fMin && fc <= fMax))
-            fail("The %s-pulse carrier %.6g MHz (cfg.wave.%s.fc_Hz or cfg.fc) is not a whole MHz in cfg.fcMin_Hz ... "
-                 "cfg.fcMax_Hz = %g ... %g MHz (the VBDR board sets it with %s).", names[i], fc / 1e6, names[i],
-                 fMin / 1e6, fMax / 1e6, regs[i]);
+    if (isVbdr) {
+        const double port = num_or("udp.vbdr.port", VBDR_PORT);
+        if (!(port >= 1 && port <= 65535 && port == floor(port))) fail("Invalid cfg.udp.vbdr.port.");
+        if (mode != 0 && mode != 1) fail("TVR VBDR requires mode 0 (dual pulse) or 1 (single pulse).");
+        if (wv[0].enable != (mode == 0) || !wv[1].enable || fs != 120e6 ||
+            nDdc != (mode ? VBDR_SINGLE_IQ : VBDR_DUAL_IQ) || !vbdr_ddc_ok(nDdc, fsOut, t0))
+            fail("TVR VBDR mode %d requires %d IQ samples at 2 MHz, the TVR zero-delay indices and a 120 MHz ADC.",
+                 mode, mode ? VBDR_SINGLE_IQ : VBDR_DUAL_IQ);
+        if ((!mode && fabs(wv[0].tTx_s) > 1e-12) || fabs(wv[1].tTx_s - (mode ? 0 : 180e-6)) > 1e-12)
+            fail("TVR VBDR transmit times must match the zero-delay indices of mode %d.", mode);
+        if (minPri < (mode ? 1175e-6 : 1075e-6) - 1e-12)
+            fail("TVR VBDR requires a PRI covering the noise gate.");
+        if (staggerSet > 4) fail("TVR VBDR needs a staggerSet in 1 ... 4.");
+        const double fc = wv[1].fc_Hz;
+        if ((!mode && wv[0].fc_Hz != fc) || !(fmod(fc, 1e6) == 0 && fc >= fMin && fc <= fMax && fc >= 150e6 && fc <= 200e6))
+            fail("TVR VBDR requires one common whole MHz carrier between 150 and 200 MHz.");
+        const int c0 = mode ? 0 : wv[0].codeIndex, c1 = wv[1].codeIndex;
+        if (c0 > 4 || c1 > 4 || (c0 && c1 && c0 != c1))
+            fail("TVR VBDR needs one shared codeIndex, a phase-code pair in 1 ... 4.");
     }
     double stcN[4], stc[4], gainN[4], gain[4];
     board_four("board.stcOptions", NULL, stcN, 4);
@@ -1396,14 +1404,10 @@ static int vbdr_check(int nDdc, const int *chUsed, int nChUsed, const Wave *wv)
     board_four("board.gain", gainN, gain, 1);
     const double nOp = num_or("board.nOperationModes", 1), op = num_or("board.operationMode", 1);
     if (!(nOp == floor(nOp) && nOp >= 1 && nOp <= 255)) fail("cfg.board.nOperationModes must be a whole number 1 ... 255.");
-    if (!(op == floor(op) && op >= 1 && op <= nOp))
+    if (isVbdr) {
+        if (op != 0 && op != 1) fail("TVR cfg.board.operationMode must be 0 (operational) or 1 (simulation).");
+    } else if (!(op == floor(op) && op >= 1 && op <= nOp))
         fail("cfg.board.operationMode must be a whole number 1 ... cfg.board.nOperationModes = %.0f.", nOp);
-    for (int k = 0; k < nChUsed && isVbdr; k++)
-        if (chUsed[k] >= 4)
-            fail("cfg.udp.format = 'vbdr' carries 4 channels (CH1 main, CH2 ... CH4 = J1 ... J3): the element numbers of "
-                 "cfg.rx.nChannelsUsedDbf and cfg.rx.nChannelsUsedSlc must be 1 ... 4 (element %d is used; [] = all "
-                 "cfg.ant.nElements elements of the DBF).", chUsed[k] + 1);
-    return isVbdr;
 }
 
 static void export_config(void)
@@ -1509,8 +1513,11 @@ static void export_config(void)
              "the first 4) and cfg.rx.nChannelsUsedSlc (the auxiliary elements of the SLC).");
     if (nCh < 1) fail("cfg.ant.nElements must be at least 1.");
     int *chDbf = xcalloc((size_t)nCh, sizeof(int)), *chSlc = xcalloc((size_t)nCh, sizeof(int));
-    const int nChUsed = channel_list("nChannelsUsedDbf", nCh, 0, chDbf);
+    const int udpFormat = udp_format();
+    const int nChUsed = channel_list("nChannelsUsedDbf", nCh, udpFormat, chDbf);
     const int nAux = channel_list("nChannelsUsedSlc", nCh, -1, chSlc);
+    if (udpFormat && (nChUsed != 1 || chDbf[0] != 0 || nAux))
+        fail("TVR VBDR carries one IQ channel: cfg.rx.nChannelsUsedDbf must be 1 or [], with no SLC elements.");
     for (int a = 0; a < nAux; a++)
         for (int k = 0; k < nChUsed; k++)
             if (chSlc[a] == chDbf[k])
@@ -1749,12 +1756,13 @@ static void export_config(void)
             fail("cfg.wave.%s.fc_Hz must be a positive carrier frequency [Hz] (or [] = cfg.fc).", names[i]);
         w->lambda_m = c / w->fc_Hz;
         {
-            const double fIFp = num("adc.fIF_Hz") + (w->fc_Hz - num("fc"));
+            /* TVR tunes its LO with the shared RF setting, as in setup_radar.m. */
+            const double fIFp = num("adc.fIF_Hz") + (udpFormat ? 0 : w->fc_Hz - num("fc"));
             const double bwHalf = 0.5 * (w->phaseCode ? 1.0 / w->chip_s : w->bandwidth_Hz);
             if (w->enable && (fIFp - bwHalf <= 0 || fIFp + bwHalf >= fs / 2))
                 fail("cfg.wave.%s.fc_Hz = %.3f MHz puts the sub-pulse on the IF %.3f MHz: it must lie inside "
-                     "(0, %.1f MHz) with its bandwidth (LO = cfg.fc - cfg.adc.fIF_Hz = %.3f MHz).", names[i],
-                     w->fc_Hz / 1e6, fIFp / 1e6, fs / 2e6, (num("fc") - num("adc.fIF_Hz")) / 1e6);
+                     "(0, %.1f MHz) with its bandwidth (LO = %.3f MHz).", names[i],
+                     w->fc_Hz / 1e6, fIFp / 1e6, fs / 2e6, (w->fc_Hz - fIFp) / 1e6);
         }
         snprintf(p, sizeof p, "wave.%s.compression", names[i]);
         const char *comp = has(p) ? str(p) : "matched";
@@ -1890,7 +1898,8 @@ static void export_config(void)
             fail("The manual DDC record (cfg.rx.nDdc = %d samples from cfg.rx.ddcT0_s = %.2f us) ends at %.1f us, after the "
                  "shortest PRI (%.1f us).", (int)nSet, ((double)m0 / fs + halfSpan) * 1e6, recEnd * 1e6, minPri * 1e6);
         for (int i = 0; i < 2; i++)
-            if (wv[i].enable && wv[i].rx1Set && wv[i].rx1 > recEnd - halfSpan + 1e-12)
+            if (wv[i].enable && wv[i].rx1Set && wv[i].rx1 > recEnd - halfSpan + 1e-12 &&
+                !num_or("rx.clipToRecord", 0))
                 fail("cfg.wave.%s.rxEnd_s = %.2f us is after the last DDC sample of the manual record (%.2f us: cfg.rx.nDdc, "
                      "cfg.rx.ddcT0_s).", names[i], wv[i].rx1 * 1e6, (recEnd - halfSpan) * 1e6);
     }
@@ -1901,11 +1910,7 @@ static void export_config(void)
         const double t1 = (double)(m0 + (long)k * ddc.D2 * ddc.D1) / fs + (ddc.L1 - 1) / 2.0 / fs;
         tDdc[k] = t1 + (ddc.L2 - 1) / 2.0 / fs1;
     }
-    int *chUsed = xcalloc((size_t)(nChUsed + nAux), sizeof(int));
-    memcpy(chUsed, chDbf, sizeof(int) * (size_t)nChUsed);
-    memcpy(chUsed + nChUsed, chSlc, sizeof(int) * (size_t)nAux);
-    const int udpFormat = vbdr_check(nDdc, chUsed, nChUsed + nAux, wv);   /* cfg.udp.format: 0 rddc, 1 vbdr */
-    free(chUsed);
+    board_check(udpFormat, radarMode, wv, nDdc, tDdc[0], fs, fsOut, minPri, staggerSet);
 
     /* CFAR window size check of the receive intervals */
     for (int i = 0; i < 2; i++) {
@@ -1940,30 +1945,6 @@ static void export_config(void)
             w->range_m[k] = c * w->delay_s[k] / 2;
         }
     }
-    /* SLC training samples of every sub-pulse (0-based, contiguous): the last trainCells samples of the
-     * receive window, or those whose range lies in cfg.slc.trainRange_m.<pulse> */
-    int slcTrainFirst[2] = { 0, 0 }, slcTrainCount[2] = { 0, 0 };
-    for (int i = 0; i < 2 && slcOn; i++) {
-        Wave *w = &wv[i];
-        if (!w->enable) continue;
-        const int f0 = w->rxFirst - 1;
-        if (!slcTrainSet[i]) {
-            slcTrainCount[i] = w->rxCount < (int)slcTrainCells ? w->rxCount : (int)slcTrainCells;
-            slcTrainFirst[i] = f0 + w->rxCount - slcTrainCount[i];
-            continue;
-        }
-        int first = -1, count = 0;
-        for (int k = 0; k < w->rxCount; k++) {
-            const double r = c * (tDdc[f0 + k] - 0.5 / fsOut - w->tTx_s) / 2;
-            if (r >= slcTrainIv[i][0] && r <= slcTrainIv[i][1]) { if (first < 0) first = f0 + k; count++; }
-        }
-        if (count == 0)
-            fail("cfg.slc.trainRange_m.%s = [%g %g] has no sample of the %s-pulse receive window (%.2f ... %.2f km).",
-                 names[i], slcTrainIv[i][0], slcTrainIv[i][1], names[i],
-                 c * (tDdc[f0] - 0.5 / fsOut - w->tTx_s) / 2e3, c * (tDdc[f0 + w->rxCount - 1] - 0.5 / fsOut - w->tTx_s) / 2e3);
-        slcTrainFirst[i] = first;
-        slcTrainCount[i] = count;
-    }
     /* handover */
     const int oR = guardR + trainR;
     const double handover = wl->enable ? wl->range_m[0] : INFINITY;
@@ -1978,6 +1959,30 @@ static void export_config(void)
             ws->nRange = nKeep;
             ws->ddcCount = nKeep + ws->nTaps - 1;
         }
+    }
+    /* Train on compressed cells remaining after the handover. On disk, cell
+     * zero is still referred to by its zero-based receive sample rxFirst. */
+    int slcTrainFirst[2] = { 0, 0 }, slcTrainCount[2] = { 0, 0 };
+    for (int i = 0; i < 2 && slcOn; i++) {
+        Wave *w = &wv[i];
+        if (!w->enable) continue;
+        const int f0 = w->rxFirst - 1;
+        if (!slcTrainSet[i]) {
+            slcTrainCount[i] = w->nRange < slcTrainCells ? w->nRange : (int)slcTrainCells;
+            slcTrainFirst[i] = f0 + w->nRange - slcTrainCount[i];
+            continue;
+        }
+        int first = -1, count = 0;
+        for (int k = 0; k < w->nRange; k++) {
+            const double r = w->range_m[k];
+            if (r >= slcTrainIv[i][0] && r <= slcTrainIv[i][1]) { if (first < 0) first = f0 + k; count++; }
+        }
+        if (count == 0)
+            fail("cfg.slc.trainRange_m.%s = [%g %g] has no compressed %s-pulse range cell (%.2f ... %.2f km).",
+                 names[i], slcTrainIv[i][0], slcTrainIv[i][1], names[i],
+                 w->range_m[0] / 1e3, w->range_m[w->nRange - 1] / 1e3);
+        slcTrainFirst[i] = first;
+        slcTrainCount[i] = count;
     }
     for (int i = 0; i < 2; i++) {                        /* CFAR-tested cells */
         Wave *w = &wv[i];

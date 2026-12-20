@@ -332,7 +332,8 @@ static int16_t sat16(double v)
  * large values that would change the plots if they were used */
 static int g_extraSamples = 0;
 
-static int test_end_to_end(const char *configPath, int mfDirect, double threshold_dB, Detection *plotOut, int snrNoise)
+static int test_end_to_end(const char *configPath, int mfDirect, double threshold_dB, Detection *plotOut, int snrNoise,
+                           double amp)
 {
     RadarConfig cfg;
     char err[256];
@@ -378,7 +379,7 @@ static int test_end_to_end(const char *configPath, int mfDirect, double threshol
     /* PRI of the configuration, amplitude per element (LSB). A staggered PRF: the pulses at the mean PRI
      * with the stagger positions in turn, so that every de-interleaved row is sampled every sum(PRI), as
      * its Doppler axis */
-    const double pri_s = cfg.meanPri_s, amp = 30.0;
+    const double pri_s = cfg.meanPri_s;
     const int nPulses = cfg.cpiLength + 60, nWith = cfg.cpiLength + 30;
 
     PriData pri;
@@ -591,15 +592,25 @@ static void test_mti_range(const char *configPath)
     if (map.power) {
         const int z = map.nfft / 2;
         const int b1 = (int)floor(pc->range_m[r1] / map.dR_m), b2 = (int)floor(pc->range_m[r2] / map.dR_m);
-        const int bLo = (int)floor(pc->range_m[pc->nRange / 2 - 20] / map.dR_m), bHi = (int)floor(pc->range_m[pc->nRange / 2 + 20] / map.dR_m);
+        /* Compare up to 100 real cells on each side. The TVR short-only
+         * profile is just 91 cells, so fixed bin offsets can go below zero
+         * or include empty parts of the display. */
+        const int guard = pc->nRange >= 240 ? 20 : 1;
         double n1 = 0, n2 = 0;
         int c1 = 0, c2 = 0;
-        for (int d = 0; d < map.nfft; d++) {
-            if (abs(d - z) <= map.notchBins + 4) continue;
-            for (int b = bLo - 100; b < bLo; b++) { n1 += map.power[(size_t)d * map.nBins + b]; c1++; }
-            for (int b = bHi; b < bHi + 100; b++) { n2 += map.power[(size_t)d * map.nBins + b]; c2++; }
+        for (int r = 0; r < pc->nRange; r++) {
+            const int delta = r - pc->nRange / 2;
+            if (abs(delta) < guard || abs(delta) >= guard + 100) continue;
+            const int b = (int)floor(pc->range_m[r] / map.dR_m);
+            if (b < 0 || b >= map.nBins) continue;
+            for (int d = 0; d < map.nfft; d++) {
+                if (abs(d - z) <= map.notchBins + 4) continue;
+                if (delta < 0) { n1 += map.power[(size_t)d * map.nBins + b]; c1++; }
+                else           { n2 += map.power[(size_t)d * map.nBins + b]; c2++; }
+            }
         }
-        n1 /= c1;  n2 /= c2;
+        CHECK(c1 > 0 && c2 > 0, "MTI range limit: no noise cells to compare");
+        n1 /= c1 ? c1 : 1;  n2 /= c2 ? c2 : 1;
         const double p1 = map.power[(size_t)z * map.nBins + b1], p2 = map.power[(size_t)z * map.nBins + b2];
         printf("MTI up to %.1f km: stationary echo before it %.1f dB, beyond it %.1f dB over the noise; noise floor "
                "beyond / before %.2f dB\n", cfg.mtiMaxRange_m / 1e3, 10 * log10(p1 / n1), 10 * log10(p2 / n2),
@@ -828,27 +839,35 @@ static void test_scan2scan(const char *configPath)
 /* Sidelobe canceller (configuration with cfg.slc.enable): a noise jammer from one direction on every
  * element (about 36 dB above the noise of an element) in every PRI. For each algorithm (QRD-SMI,
  * QRD-RLS, NLMS) the SLC output of every beam, outside the training samples, is at least 10 dB below
- * the DBF output and within 3 dB of the noise alone (the jammer cancelled); without the jammer the
+ * the pulse compression output and within 3 dB of the noise alone (the jammer cancelled); without the jammer the
  * SLC adds less than 1 dB of noise. */
-typedef struct { const RadarConfig *cfg; int pulse; double pDbf, pSlc; long nDbf, nSlc; } SlcSink;
+typedef struct { const RadarConfig *cfg; int pulse, stage; double pMf, pSlc; long nMf, nSlc; } SlcSink;
 
 static void slc_block(void *user, const BlockOutput *o)
 {
     SlcSink *k = user;
-    if (o->pulse != k->pulse || (o->kind != LOG_DBF && o->kind != LOG_SLC)) return;
+    if (o->pulse != k->pulse) return;
     const PulseConfig *pc = &k->cfg->pulse[o->pulse];
+    if (o->kind == LOG_DBF) {
+        CHECK(k->stage == 0 && o->nSamples == pc->ddcCount, "DBF must return compression input first");
+        k->stage = 1;
+        return;
+    }
+    CHECK((k->stage == 1 && o->kind == LOG_MF) || (k->stage == 2 && o->kind == LOG_SLC),
+          "expected pulse compression then SLC after DBF");
+    k->stage = o->kind == LOG_MF ? 2 : 0;
+    CHECK(o->nSamples == 0 && o->nRange == pc->nRange, "MF and SLC both log compressed range cells");
     double sum = 0;
     long cnt = 0;
     for (int b = 0; b < o->nBeams; b++)
-        for (int j = 0; j < o->nSamples; j++) {
-            const int t = o->first + j;                     /* DDC sample */
-            if (t < pc->rxFirst || t >= pc->rxFirst + pc->rxCount) continue;
+        for (int j = 0; j < o->nRange; j++) {
+            const int t = pc->rxFirst + j;
             if (t >= pc->slcTrainFirst && t < pc->slcTrainFirst + pc->slcTrainCount) continue;
-            const double re = o->re[(size_t)b * o->nSamples + j], im = o->im[(size_t)b * o->nSamples + j];
+            const double re = o->re[(size_t)b * o->nRange + j], im = o->im[(size_t)b * o->nRange + j];
             sum += re * re + im * im;
             cnt++;
         }
-    if (o->kind == LOG_DBF) { k->pDbf = sum; k->nDbf = cnt; }
+    if (o->kind == LOG_MF) { k->pMf = sum; k->nMf = cnt; }
     else { k->pSlc = sum; k->nSlc = cnt; }
 }
 
@@ -863,6 +882,13 @@ static void test_slc(const char *configPath)
     }
     static const char *names[3] = { "QRD-SMI", "QRD-RLS", "NLMS" };
     const int pulse = cfg.pulse[PULSE_LONG].enable ? PULSE_LONG : PULSE_SHORT;
+    /* A short pulse can have fewer compressed cells than trainCells. Keep
+     * half the profile for an independent measurement in that case. */
+    PulseConfig *pc = &cfg.pulse[pulse];
+    if (pc->slcTrainCount == pc->nRange) {
+        pc->slcTrainCount = pc->nRange / 2;
+        pc->slcTrainFirst = pc->rxFirst + pc->nRange - pc->slcTrainCount;
+    }
     PriData pri;
     memset(&pri, 0, sizeof pri);
     pri.nCh = cfg.nCh;
@@ -872,13 +898,13 @@ static void test_slc(const char *configPath)
     pri.iq = malloc(sizeof(int16_t) * 2 * (size_t)cfg.nCh * cfg.nDdc);
     const double phi = 2.0;                                 /* jammer phase step between the elements */
     for (int m = 0; m < 3; m++) {
-        double noiseDbf = 0, noiseSlc = 0;
+        double noiseMf = 0, noiseSlc = 0;
         for (int jam = 0; jam < 2; jam++) {
             cfg.slcMethod = m;
             cfg.slcWeightMemory = 1;                        /* the weights of every PRI (the algorithm alone) */
             Processor *proc = processor_create(&cfg, 1);
-            processor_set_log(proc, LOG_DBF | LOG_SLC);
-            SlcSink sink = { &cfg, pulse, 0, 0, 0, 0 };
+            processor_set_log(proc, LOG_DBF | LOG_MF | LOG_SLC);
+            SlcSink sink = { &cfg, pulse, 0, 0, 0, 0, 0 };
             ProcessorCallbacks cb;
             memset(&cb, 0, sizeof cb);
             cb.user = &sink;
@@ -896,22 +922,24 @@ static void test_slc(const char *configPath)
                         v[1] = sat16(jr * sn + ji * c + 16.0 * gauss());
                     }
                 }
+                sink.nMf = sink.nSlc = 0;
                 processor_process(proc, &pri, &cb);
+                CHECK(sink.stage == 0 && sink.nMf == sink.nSlc && sink.nMf > 0, "missing or incomplete MF / SLC output");
             }
             processor_destroy(proc);
-            const double dbf = sink.pDbf / (sink.nDbf ? sink.nDbf : 1), slc = sink.pSlc / (sink.nSlc ? sink.nSlc : 1);
+            const double mf = sink.pMf / (sink.nMf ? sink.nMf : 1), slc = sink.pSlc / (sink.nSlc ? sink.nSlc : 1);
             if (!jam) {
-                noiseDbf = dbf;
+                noiseMf = mf;
                 noiseSlc = slc;
-                CHECK(slc < 1.26 * dbf, "%s without jammer: SLC output %.1f dB above the DBF output (limit 1 dB)",
-                      names[m], 10 * log10(slc / dbf));
+                CHECK(slc < 1.26 * mf, "%s without jammer: SLC output %.1f dB above the MF output (limit 1 dB)",
+                      names[m], 10 * log10(slc / mf));
             } else {
-                CHECK(slc < 0.1 * dbf && slc < 2.0 * noiseDbf,
-                      "%s: jammer %.1f dB above the noise at the DBF output, SLC output %.1f dB above it (limits: "
-                      "10 dB below the DBF output, 3 dB above the noise)", names[m], 10 * log10(dbf / noiseDbf),
-                      10 * log10(slc / noiseDbf));
-                printf("SLC %s: DBF output %.1f dB, SLC output %.1f dB above the noise (no jammer: %.2f dB)\n", names[m],
-                       10 * log10(dbf / noiseDbf), 10 * log10(slc / noiseDbf), 10 * log10(noiseSlc / noiseDbf));
+                CHECK(slc < 0.1 * mf && slc < 2.0 * noiseMf,
+                      "%s: jammer %.1f dB above the noise at the MF output, SLC output %.1f dB above it (limits: "
+                      "10 dB below the MF output, 3 dB above the noise)", names[m], 10 * log10(mf / noiseMf),
+                      10 * log10(slc / noiseMf));
+                printf("SLC %s: MF output %.1f dB, SLC output %.1f dB above the noise (no jammer: %.2f dB)\n", names[m],
+                       10 * log10(mf / noiseMf), 10 * log10(slc / noiseMf), 10 * log10(noiseSlc / noiseMf));
             }
         }
     }
@@ -927,7 +955,9 @@ int main(int argc, char **argv)
     if (argc > 1) {
         /* fast convolution (where cheaper) and direct matched filter: same plot */
         Detection a, b;
-        if (test_end_to_end(argv[1], 0, NAN, &a, SNR_NOISE_MEDIAN) && test_end_to_end(argv[1], 1, NAN, &b, SNR_NOISE_MEDIAN)) {
+        const double amp = 30.0;
+        if (test_end_to_end(argv[1], 0, NAN, &a, SNR_NOISE_MEDIAN, amp) &&
+            test_end_to_end(argv[1], 1, NAN, &b, SNR_NOISE_MEDIAN, amp)) {
             CHECK(a.rIdx == b.rIdx && a.dIdx == b.dIdx && a.beam == b.beam && a.hits == b.hits,
                   "fast and direct matched filter give different plots");
             CHECK(fabs(a.snr_dB - b.snr_dB) < 0.01 && fabs(a.power / b.power - 1) < 1e-4,
@@ -939,29 +969,35 @@ int main(int argc, char **argv)
         {
             Detection e;
             g_extraSamples = 500;
-            if (test_end_to_end(argv[1], 0, NAN, &e, SNR_NOISE_MEDIAN))
+            if (test_end_to_end(argv[1], 0, NAN, &e, SNR_NOISE_MEDIAN, amp))
                 CHECK(e.rIdx == a.rIdx && e.dIdx == a.dIdx && e.beam == a.beam && e.hits == a.hits && e.power == a.power,
                       "a record with 500 more DDC samples changes the plot");
             g_extraSamples = 0;
             printf("records with 500 DDC samples more than the configuration: the same plot\n");
         }
         /* the same target with the CFAR threshold raised far above its peak (run-time change) */
-        test_end_to_end(argv[1], 0, 45.0, &a, SNR_NOISE_MEDIAN);
+        test_end_to_end(argv[1], 0, 45.0, &a, SNR_NOISE_MEDIAN, amp);
         /* the SNR with the CFAR noise of the cell instead of the median of the map:
          * the same plot, a target alone in noise has nearly the same SNR */
         Detection c;
-        if (test_end_to_end(argv[1], 0, NAN, &c, SNR_NOISE_CFAR) && test_end_to_end(argv[1], 0, NAN, &a, SNR_NOISE_MEDIAN)) {
+        double tol = 1.5, snrAmp = amp;
+        RadarConfig cc;
+        char e2[256];
+        if (radar_config_load(argv[1], &cc, e2, sizeof e2) == 0) {
+            const int p = test_pulse(&cc);
+            if (cc.pulse[p].waveform == WAVE_PHASE_CODE) {
+                tol = 2.5;
+                /* With array gain the TVR 13-chip pulse puts the strong target's
+                 * sidelobes above the local noise. Use a 6 dB weaker target
+                 * just for comparing the two noise estimates. */
+                if (p == PULSE_SHORT && cc.nChUsed > 8) snrAmp *= 0.5;
+            }
+            radar_config_free(&cc);
+        }
+        if (test_end_to_end(argv[1], 0, NAN, &c, SNR_NOISE_CFAR, snrAmp) &&
+            test_end_to_end(argv[1], 0, NAN, &a, SNR_NOISE_MEDIAN, snrAmp)) {
             CHECK(a.rIdx == c.rIdx && a.dIdx == c.dIdx && a.beam == c.beam && a.hits == c.hits && a.power == c.power,
                   "the SNR noise changes the plot");
-            /* within 1.5 dB with LFM; a phase code (25 chips when the short pulse is the test pulse)
-             * puts range sidelobes of the strong target into the CFAR training cells: 2.5 dB */
-            double tol = 1.5;
-            RadarConfig cc;
-            char e2[256];
-            if (radar_config_load(argv[1], &cc, e2, sizeof e2) == 0) {
-                if (cc.pulse[test_pulse(&cc)].waveform == WAVE_PHASE_CODE) tol = 2.5;
-                radar_config_free(&cc);
-            }
             CHECK(fabs(a.snr_dB - c.snr_dB) < tol, "SNR with the median %.2f dB, with the CFAR noise %.2f dB (limit %.1f dB)",
                   a.snr_dB, c.snr_dB, tol);
             printf("SNR of the target: %.2f dB with the median of the map, %.2f dB with the CFAR noise\n",

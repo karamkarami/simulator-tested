@@ -1,16 +1,17 @@
-function [hdr, I, Q] = udp_receive_pulse(rx, format)
+function [hdr, I, Q, spectrum] = udp_receive_pulse(rx, format)
 %UDP_RECEIVE_PULSE  Receive and reassemble the DDC output of one PRI sent by udp_send_pulse.m.
 %   [hdr, I, Q] = UDP_RECEIVE_PULSE(rx) reads datagrams from the receiver
 %   rx (see udp_receiver_open.m) until all packets of one PRI have arrived.
 %   Packets of another PRI restart the reassembly. I and Q are int16
 %   [nSamples x nChannels]. This function is a reference implementation of
 %   the stream format for a receiver.
-%   [hdr, I, Q] = UDP_RECEIVE_PULSE(rx, 'vbdr') receives one stream of the VBDR board
-%   (udp_make_vbdr.m): I, Q [nSamples x 4] (CH1 ... CH4) and hdr with the fields of the stream:
-%   streamNumber (= pulseNumber), nPackets, loss, prfNumber, antennaAz_deg, prevPri_s, pri_s,
-%   marker (0x5555). The receiver derives the rest (time, scan, stagger, DDC layout).
+%   [hdr, I, Q, spectrum] = UDP_RECEIVE_PULSE(rx, 'vbdr') reads one
+%   TVR frame in either packet order. I and Q are baseband column vectors,
+%   spectrum is the real IF column (empty for RDDC). Only the previous PRT
+%   is on the wire, so hdr.prevPri_s does not imply the current PRI.
+spectrum = [];
 if nargin >= 2 && strcmpi(format, 'vbdr')
-    [hdr, I, Q] = receive_vbdr(rx);
+    [hdr, I, Q, spectrum] = receive_vbdr(rx);
     return
 end
 bytes = [];
@@ -55,48 +56,59 @@ I = reshape(iq(1, :), nSamples, nChannels);
 Q = reshape(iq(2, :), nSamples, nChannels);
 end
 
-function [hdr, I, Q] = receive_vbdr(rx)
-parts = {};
-stream = -1;
-nPk = inf;
-while sum(~cellfun(@isempty, parts)) < nPk
+function [hdr, I, Q, spectrum] = receive_vbdr(rx)
+layouts = [udp_vbdr_layout(0), udp_vbdr_layout(1)];
+frame = [];
+params = cell(1, 2);
+parts = cell(1, 2);
+while isempty(parts{1}) || isempty(parts{2})
     pkt = read_datagram(rx);
     if isempty(pkt), error('udp_receive_pulse: timeout'); end
-    if numel(pkt) < 29, continue; end
-    lab = double(typecast(pkt(1:12), 'uint32'));       % stream, packet number, packets per stream
-    if lab(3) < 2 || mod(lab(3), 2) || lab(2) < 1 || lab(2) > lab(3), continue; end
-    if lab(1) ~= stream || lab(3) ~= nPk               % first packet of a new stream
-        stream = lab(1);
-        nPk = lab(3);
-        parts = cell(1, nPk);
-        lossTxt = char(pkt(13:28));
+    if numel(pkt) < 80 || mod(numel(pkt), 2), continue; end
+    words = bitor(uint16(pkt(1:2:end)), bitshift(uint16(pkt(2:2:end)), 8));
+    meta = double(words(1:8));
+    par = double(words(9:40));
+    if meta(5) ~= 1 || meta(6) > 1 || meta(8) ~= numel(pkt) || ...
+            par(4) ~= hex2dec('5555') || par(9) > 3 || par(10) > 50
+        continue
     end
-    parts{lab(2)} = pkt(29:end);
+    j = meta(6) + 1;
+    if j == 1
+        m = find([layouts.nDdc] == meta(7));
+    else
+        m = find([layouts.nSpectrum] == meta(7));
+    end
+    if isempty(m) || layouts(m).packetBytes(j) ~= numel(pkt), continue; end
+
+    id = meta(1) + 65536*meta(2);
+    fields = par([1 2 5 9 10]);                  % shared system parameters
+    if isempty(frame) || id ~= frame
+        if ~isempty(frame) && mod(id - frame, 2^32) >= 2^31, continue; end
+        frame = id;                              % discard an incomplete older frame
+        parts = cell(1, 2);
+        layoutIndex = m;
+        common = fields;
+    elseif m ~= layoutIndex || ~isequal(fields, common) || ~isempty(parts{j})
+        continue
+    end
+    parts{j} = typecast(words(41:end), 'int16');
+    params{j} = par;
 end
-half = {[parts{1:nPk/2}], [parts{nPk/2+1:end}]};
-if numel(half{1}) ~= numel(half{2}) || mod(numel(half{1}) - 64, 8) || numel(half{1}) < 64
-    error('udp_receive_pulse: the halves of stream %d have %d and %d bytes', stream, numel(half{1}), numel(half{2}));
-end
-nS = (numel(half{1}) - 64) / 8;
-I = zeros(nS, 4, 'int16');  Q = I;
-for h = 1:2
-    d = reshape(typecast(half{h}(65:end), 'int16'), 4, nS);
-    I(:, 2*h-1) = d(1, :).';  Q(:, 2*h-1) = d(2, :).';
-    I(:, 2*h)   = d(3, :).';  Q(:, 2*h)   = d(4, :).';
-end
-par = double(typecast(half{1}(1:64), 'uint16'));
-lossTxt = lossTxt(lossTxt ~= 0);
-hdr.streamNumber  = stream;
-hdr.pulseNumber   = stream;
-hdr.nPackets      = nPk;
-hdr.loss          = sscanf(lossTxt, 'Loss=%d');
-hdr.prfNumber     = par(1);
-hdr.antennaAz_deg = par(2) * 360 / 65536;
-hdr.marker        = par(4);
-hdr.prevPri_s     = par(5) * 1e-6;
-hdr.pri_s         = par(6) * 1e-6;
-hdr.params        = par;
-hdr.params2       = double(typecast(half{2}(1:64), 'uint16'));
+I = parts{1}(1:2:end).';
+Q = parts{1}(2:2:end).';
+spectrum = parts{2}.';
+hdr.frameNumber   = frame;
+hdr.pulseNumber   = frame;
+hdr.mode          = layouts(layoutIndex).mode;
+hdr.nPackets      = 2;
+hdr.prfNumber     = params{1}(1);
+hdr.antennaAz_deg = params{1}(2) * 360 / 65536;
+hdr.marker        = params{1}(4);
+hdr.prevPri_s     = params{1}(5) * 1e-6;
+hdr.codeIndex     = params{1}(9);
+hdr.rfIndex       = params{1}(10);
+hdr.params        = params{1};
+hdr.params2       = params{2};
 end
 
 function pkt = read_datagram(rx)

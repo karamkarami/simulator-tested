@@ -303,12 +303,12 @@ int radar_config_load(const char *path, RadarConfig *cfg, char *err, size_t errL
                 set_error(&rs, "invalid pulse compression of the %s pulse", names[p]);
             snprintf(key, sizeof key, "%s_rxFirst", names[p]);  pc->rxFirst = get_int(&rs, key);
             snprintf(key, sizeof key, "%s_rxCount", names[p]);  pc->rxCount = get_int(&rs, key);
-            if (cfg->slcEnabled) {                        /* SLC training samples inside the receive interval */
+            if (cfg->slcEnabled) {                        /* compressed cell 0 is aligned to rxFirst */
                 snprintf(key, sizeof key, "%s_slcTrainFirst", names[p]);  pc->slcTrainFirst = get_int(&rs, key);
                 snprintf(key, sizeof key, "%s_slcTrainCount", names[p]);  pc->slcTrainCount = get_int(&rs, key);
                 if (!rs.failed && (pc->slcTrainCount < 1 || pc->slcTrainFirst < pc->rxFirst ||
-                                   pc->slcTrainFirst + pc->slcTrainCount > pc->rxFirst + pc->rxCount))
-                    set_error(&rs, "the SLC training samples of the %s pulse are not in its receive interval", names[p]);
+                                   (int64_t)pc->slcTrainFirst - pc->rxFirst + pc->slcTrainCount > pc->nRange))
+                    set_error(&rs, "SLC training outside the %s pulse compression range. Re-export the configuration.", names[p]);
             }
             if (!rs.failed && (pc->ddcCount != pc->nRange + pc->nTaps - 1 || pc->rxCount < 1 ||
                                pc->rxFirst < 0 || pc->rxFirst + pc->rxCount > cfg->nDdc ||

@@ -89,6 +89,7 @@
 #include <QVBoxLayout>
 #include <QFont>
 #include <QFontDatabase>
+#include <QFontInfo>
 #include <QFontMetrics>
 #include <QKeyEvent>
 #include <QMenu>
@@ -419,9 +420,8 @@ QString plot_text(const Detection &d, bool isDet = false)
     return rows.join(QStringLiteral("<br>"));
 }
 
-/* A row of the timing panel: the label shortened to 15 characters ("1-D" ->
- * "1D", then "range" -> "rng", "Doppler" -> "Dop", then cut), the value
- * right-aligned in 9 (24 characters in all). */
+/* Keep the configurable detector and tracker labels compact. The timing
+ * column allows 17 characters for "Pulse compression" and 9 for the value. */
 QString timing_label(QString name)
 {
     name.replace(QStringLiteral("-D"), QStringLiteral("D"));
@@ -432,7 +432,7 @@ QString timing_label(QString name)
 
 QString timing_row(const QString &name, double us)
 {
-    return QStringLiteral("%1%2").arg(timing_label(name), -15).arg(us, 9, 'f', 1);
+    return QStringLiteral("%1%2").arg(name, -17).arg(us, 9, 'f', 1);
 }
 
 /* Event positions (the accessors differ between Qt 5 and Qt 6). */
@@ -472,8 +472,8 @@ static std::vector<DisplayMode> available_modes()
 {
     std::vector<DisplayMode> m = { DisplayMode::Plots, DisplayMode::Detections, DisplayMode::Both, DisplayMode::Video };
     if (g_dbfOut.load()) m.push_back(DisplayMode::DbfOut);
-    if (g_slcOut.load()) m.push_back(DisplayMode::SlcOut);
     m.push_back(DisplayMode::MfOut);
+    if (g_slcOut.load()) m.push_back(DisplayMode::SlcOut);
     return m;
 }
 
@@ -2839,7 +2839,7 @@ public:
                              ppi_->setDisplayMode((DisplayMode)mode_->itemData(i).toInt());
                              ppi_->setFocus();
                          });
-        QLabel *beamLabel = new QLabel(g_slcOut.load() ? QStringLiteral("Beam after DBF (DBF out, SLC out, MF out, range-Doppler)")
+        QLabel *beamLabel = new QLabel(g_slcOut.load() ? QStringLiteral("Beam after DBF (DBF out, MF out, SLC out, range-Doppler)")
                                                        : QStringLiteral("Beam after DBF (DBF out, MF out, range-Doppler)"), panel);
         beamLabel->setWordWrap(true);
         v->addWidget(beamLabel);
@@ -2903,10 +2903,15 @@ public:
         title(QStringLiteral("Mean time per PRI [us]"));
         timing_ = new QLabel(QStringLiteral("waiting for the processing ..."), panel);
         QFont mono = QFontDatabase::systemFont(QFontDatabase::FixedFont);
+        if (!QFontInfo(mono).fixedPitch()) {           /* some platforms return the application font */
+            mono.setFamily(QStringLiteral("monospace"));
+            mono.setStyleHint(QFont::Monospace);
+        }
         mono.setPixelSize(11);
         timing_->setFont(mono);
         timing_->setStyleSheet(QStringLiteral("background: #101010; padding: 4px;"));
-        timing_->setMinimumHeight(QFontMetrics(mono).lineSpacing() * 18 + 12);  /* 18 rows, stable layout */
+        const QFontMetrics metrics(mono);
+        timing_->setMinimumHeight(std::max(metrics.height(), metrics.lineSpacing()) * 19 + 12);
         timing_->setAlignment(Qt::AlignLeft | Qt::AlignTop);
         v->addWidget(timing_);
         QLabel *help = new QLabel(QStringLiteral("Wheel: zoom   Drag: pan\nDouble click: reset\nHover: data tip   "
@@ -3136,18 +3141,18 @@ public:
         /* processing thread: the blocks, the console output and the data handed
          * to the PPI (all within the PRI: Total); the drawing runs in the GUI
          * thread, in parallel with the processing, so it is not part of Total.
-         * Labels of at most 15 characters, so the value column stays visible. */
+         * Labels of at most 17 characters, so the value column stays visible. */
         std::vector<std::pair<QString, double>> rows = {
-            { QStringLiteral("DBF"), t.dbf_ms - o.dbf_ms }, { QStringLiteral("Matched filter"), t.mf_ms - o.mf_ms },
+            { QStringLiteral("DBF"), t.dbf_ms - o.dbf_ms }, { QStringLiteral("Pulse compression"), t.mf_ms - o.mf_ms },
             { QStringLiteral("MTI (clutter)"), t.mti_ms - o.mti_ms },
             { QStringLiteral("Doppler FFT+NCI"), t.doppler_ms - o.doppler_ms },
-            { detName_, t.cfar_ms - o.cfar_ms }, { QStringLiteral("Peak interp."), t.interp_ms - o.interp_ms },
+            { timing_label(detName_), t.cfar_ms - o.cfar_ms }, { QStringLiteral("Peak interp."), t.interp_ms - o.interp_ms },
             { QStringLiteral("Plot extractor"), t.extract_ms - o.extract_ms },
-            { QString::fromStdString(trk), t.track_ms - o.track_ms },
+            { timing_label(QString::fromStdString(trk)), t.track_ms - o.track_ms },
             { QStringLiteral("Logging (copy)"), t.log_ms - o.log_ms },
             { QStringLiteral("Console output"), t.console_ms - o.console_ms },
             { QStringLiteral("Display (post)"), t.display_ms - o.display_ms } };
-        if (g_slcOut.load()) rows.insert(rows.begin() + 1, { QStringLiteral("SLC"), t.slc_ms - o.slc_ms });
+        if (g_slcOut.load()) rows.insert(rows.begin() + 2, { QStringLiteral("SLC"), t.slc_ms - o.slc_ms });
         QStringList lines;
         double sum = 0.0;
         for (const auto &r : rows) {
@@ -3169,7 +3174,7 @@ public:
         if (writer < logWriterPrev_) logWriterPrev_ = 0.0;     /* a new log */
         lines << timing_row(QStringLiteral("Log writer"), (writer - logWriterPrev_) * 1e3 * k);
         logWriterPrev_ = writer;
-        lines << QStringLiteral(" (GUI, writer threads, ffmpeg");
+        lines << QStringLiteral(" (GUI, writer, ffmpeg run");
         lines << QStringLiteral("  in parallel: not in Total)");
         lines << QStringLiteral("last %1 of %2 PRIs").arg((qulonglong)nPri).arg((qulonglong)t.pris);
         timingPrev_ = t;
@@ -3242,7 +3247,7 @@ private:
             logBlock_[i] = new QCheckBox(QString::fromLatin1(names[i]), box);
             logBlock_[i]->setChecked(mask & (1 << i));
             c->addWidget(logBlock_[i]);
-            if (i == 1 && g_slcOut.load()) {             /* the SLC output (only with the SLC), after the DBF */
+            if (i == 2 && g_slcOut.load()) {             /* SLC after pulse compression */
                 logSlc_ = new QCheckBox(QStringLiteral("SLC output"), box);
                 logSlc_->setChecked(mask & LOG_SLC);
                 c->addWidget(logSlc_);
@@ -3314,37 +3319,42 @@ private:
             return c;
         };
         bMode_    = combo(QStringLiteral("Radar Mode"), 0, 0, BOARD_MODE);
-        bCode_    = combo(QStringLiteral("Phase Code"), 0, 1, BOARD_CODE);
-        bStagger_ = combo(QStringLiteral("Stagger Pattern"), 0, 2, BOARD_STAGGER);
-        bRpm_     = combo(QStringLiteral("RPM"), 0, 3, BOARD_RPM);
-        bStcMain_  = combo(QStringLiteral("STC Main"), 1, 0, BOARD_STC_MAIN);
-        bStcAux_   = combo(QStringLiteral("STC Auxiliary"), 1, 1, BOARD_STC_J1, BOARD_REQ_SET_AUX);
-        bGainMain_ = combo(QStringLiteral("Gain Main"), 2, 0, BOARD_GAIN_MAIN);
-        bGainAux_  = combo(QStringLiteral("Gain Auxiliary"), 2, 1, BOARD_GAIN_J1, BOARD_REQ_SET_AUX);
+        bCode_    = combo(bi->tvr ? QStringLiteral("Code Index") : QStringLiteral("Phase Code"), 0, 1, BOARD_CODE);
+        bStagger_ = combo(bi->tvr ? QStringLiteral("PRT Index") : QStringLiteral("Stagger Pattern"), 0, 2, BOARD_STAGGER);
+        bRpm_     = combo(bi->tvr ? QStringLiteral("RPM (local)") : QStringLiteral("RPM"), 0, 3, BOARD_RPM);
+        if (!bi->tvr) {
+            bStcMain_  = combo(QStringLiteral("STC Main"), 1, 0, BOARD_STC_MAIN);
+            bStcAux_   = combo(QStringLiteral("STC Auxiliary"), 1, 1, BOARD_STC_J1, BOARD_REQ_SET_AUX);
+            bGainMain_ = combo(QStringLiteral("Gain Main"), 2, 0, BOARD_GAIN_MAIN);
+            bGainAux_  = combo(QStringLiteral("Gain Auxiliary"), 2, 1, BOARD_GAIN_J1, BOARD_REQ_SET_AUX);
+        }
         bOp_ = combo(QStringLiteral("Operation Mode"), 3, 0, BOARD_OPMODE);
-        for (int i = 0; i < 2; i++) {                    /* F1 (short pulse), F2 (long pulse) [MHz] */
-            QLabel *fl = new QLabel(i ? QStringLiteral("F2") : QStringLiteral("F1"), box);
+        for (int i = 0; i < (bi->tvr ? 1 : 2); i++) {
+            const int item = bi->tvr ? BOARD_RF : (i ? BOARD_F2 : BOARD_F1);
+            QLabel *fl = new QLabel(QString::fromLatin1(board_item_name(item)), box);
             fl->setContentsMargins(80, 0, 0, 0);
             g->addWidget(fl, 3, 2 + 2 * i);
             QHBoxLayout *h = new QHBoxLayout();
             bF_[i] = new QSpinBox(box);
-            bF_[i]->setRange(bi->fcMin_MHz, bi->fcMax_MHz);
+            bF_[i]->setRange(bi->tvr ? std::max(150, bi->fcMin_MHz) : bi->fcMin_MHz,
+                             bi->tvr ? std::min(200, bi->fcMax_MHz) : bi->fcMax_MHz);
             bF_[i]->setSuffix(QStringLiteral(" MHz"));
             bF_[i]->setKeyboardTracking(false);
             bF_[i]->setCorrectionMode(QAbstractSpinBox::CorrectToNearestValue);   /* out-of-range text -> nearest limit */
-            bF_[i]->setToolTip(i ? QStringLiteral("carrier of the long pulse (sent as F2 - %1 MHz)").arg(bi->fcMin_MHz)
-                                 : QStringLiteral("carrier of the short pulse (sent as F1 - %1 MHz)").arg(bi->fcMin_MHz));
+            if (bi->tvr) bF_[i]->setToolTip(QStringLiteral("Shared RF frequency (150 MHz + RF index)"));
+            else bF_[i]->setToolTip(i ? QStringLiteral("carrier of the long pulse (sent as F2 - %1 MHz)").arg(bi->fcMin_MHz)
+                                      : QStringLiteral("carrier of the short pulse (sent as F1 - %1 MHz)").arg(bi->fcMin_MHz));
             h->addWidget(bF_[i]);
             bFApply_[i] = new QPushButton(QStringLiteral("Apply"), box);
             h->addWidget(bFApply_[i]);
             g->addLayout(h, 3, 3 + 2 * i);
-            QObject::connect(bFApply_[i], &QPushButton::clicked, [this, i]() {
+            QObject::connect(bFApply_[i], &QPushButton::clicked, [this, i, item]() {
                 bF_[i]->interpretText();                          /* take what is typed, clamped to the range */
                 const int v = bF_[i]->value();
                 if (v < bF_[i]->minimum() || v > bF_[i]->maximum() ||
-                    board_control_request(g_board, BOARD_REQ_SET, i ? BOARD_F2 : BOARD_F1, v, nullptr) == -2)
-                    bStatus_->setText(QStringLiteral("F%1 must be between %2 and %3 MHz")
-                                      .arg(i + 1).arg(bF_[i]->minimum()).arg(bF_[i]->maximum()));
+                    board_control_request(g_board, BOARD_REQ_SET, item, v, nullptr) == -2)
+                    bStatus_->setText(QStringLiteral("%1 must be between %2 and %3 MHz")
+                                      .arg(QString::fromLatin1(board_item_name(item))).arg(bF_[i]->minimum()).arg(bF_[i]->maximum()));
             });
         }
         for (int col = 0; col < 8; col++) g->setColumnStretch(col, 0);   /* each label next to its field */
@@ -3408,17 +3418,25 @@ private:
             c->blockSignals(b);
         };
         QList<QPair<QString, double>> modes, codes, staggers, rpms, ops;
-        for (int i = 0; i < bi->nModes; i++)
+        for (int i = 0; i < bi->nModes; i++) {
+            if (!board_mode_info(bi, bi->modes[i].mode)) continue;
             modes << qMakePair(QStringLiteral("%1  %2").arg(bi->modes[i].mode).arg(QString::fromLatin1(bi->modes[i].name)),
                                (double)bi->modes[i].mode);
-        for (int i = 1; i <= bi->nOperationModes; i++) ops << qMakePair(QString::number(i), (double)i);
+        }
+        if (bi->tvr) ops << qMakePair(QStringLiteral("0  OPR"), 0.0) << qMakePair(QStringLiteral("1  Sim"), 1.0);
+        else for (int i = 1; i <= bi->nOperationModes; i++) ops << qMakePair(QString::number(i), (double)i);
         const bool idle = !st.busy;
         fill(bMode_, modes, st.mode, idle);
         fill(bOp_, ops, st.opMode, idle);
         if (m) {
-            for (int i = 0; i < m->nCodes; i++) codes << qMakePair(QString::number(m->codes[i]), (double)m->codes[i]);
+            /* MATLAB code and stagger pairs are one-based. Show their zero-based TVR indices. */
+            const int offset = bi->tvr ? 1 : 0;
+            for (int i = 0; i < m->nCodes; i++)
+                codes << qMakePair(QString::number(m->codes[i] - offset), (double)m->codes[i]);
             for (int i = 0; i < m->nStagger; i++)
-                staggers << qMakePair(QString::number(m->staggerSets[i]), (double)m->staggerSets[i]);
+                staggers << qMakePair(QString::number(m->staggerSets[i] - offset), (double)m->staggerSets[i]);
+            if (bi->tvr && codes.isEmpty()) codes << qMakePair(QStringLiteral("0"), 0.0);
+            if (bi->tvr && staggers.isEmpty()) staggers << qMakePair(QStringLiteral("0"), 0.0);
             for (int i = 0; i < m->nRpm; i++) rpms << qMakePair(QString::number(m->rpms[i]), m->rpms[i]);
             fill(bCode_, codes, st.cur.code, idle && m->nCodes > 0);
             fill(bStagger_, staggers, st.cur.stagger, idle && m->staggered);
@@ -3440,11 +3458,13 @@ private:
                 }
                 aux->setToolTip(QStringLiteral("J1 = %1, J2 = %2, J3 = %3").arg(values[1]).arg(values[2]).arg(values[3]));
             };
-            fillChannels(bStcMain_, bStcAux_, m->stcOptions, st.cur.stc);
-            fillChannels(bGainMain_, bGainAux_, m->gainOptions, st.cur.gain);
-            const int f[2] = { st.cur.f1_MHz, st.cur.f2_MHz };
-            for (int i = 0; i < 2; i++) {
-                const bool on = m->enable[i] != 0;
+            if (!bi->tvr) {
+                fillChannels(bStcMain_, bStcAux_, m->stcOptions, st.cur.stc);
+                fillChannels(bGainMain_, bGainAux_, m->gainOptions, st.cur.gain);
+            }
+            const int f[2] = { bi->tvr && !m->enable[0] ? st.cur.f2_MHz : st.cur.f1_MHz, st.cur.f2_MHz };
+            for (int i = 0; i < (bi->tvr ? 1 : 2); i++) {
+                const bool on = bi->tvr || m->enable[i] != 0;
                 const bool b = bF_[i]->blockSignals(true);
                 if (on) bF_[i]->setValue(f[i]);
                 bF_[i]->setEnabled(idle && on);

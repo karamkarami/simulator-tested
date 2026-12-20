@@ -371,7 +371,7 @@ set(h.title, 'String', sprintf('Scan %d   t = %.2f s   az = %5.1f deg   %szoom x
 end
 
 function S = draw_video(S, on)
-% Raw data (video, DBF out, SLC out, MF out): the map as an image (transparent where there is no data), and
+% Raw data (video, DBF out, MF out, SLC out): the map as an image (transparent where there is no data), and
 % its colour scale. The map must hold the data of the selected mode (and beam).
 h = S.h;
 vis = {'off', 'on'};
@@ -496,23 +496,23 @@ paused = '';  if S.opt.paused, paused = '   [PAUSED]'; end
 set(h.rdTitle, 'FontSize', 9, 'String', sprintf('Range-Doppler, beam %d   t = %.2f s   az %.1f deg   peak %.1f dB%s', ...
     rd.beam, rd.t_s, rd.az_deg, mx, paused));
 % the plot below the map: the cut through the cursor / selected / strongest cell
-[cb, cd, src] = rd_cut(S, rd, b0, b1);
+[cb, cutDoppler, src] = rd_cut(S, rd, b0, b1);
 detBin = [];
 if ~isempty(rd.dets), detBin = floor(rd.dets(:, 1) / dR) + 1; end
 if strcmp(S.opt.rdLower, 'range')
     bins = b0:b1;
-    x = (bins - 0.5) * dR / 1e3;  y = dBall(bins, cd).';
+    x = (bins - 0.5) * dR / 1e3;  y = dBall(bins, cutDoppler).';
     lowX = full(1:2);
     m = find(~isnan(y));
     S.lowPts = [x(m).' y(m).' bins(m).'];
     md = [];
-    if ~isempty(detBin), md = find(rd.dets(:, 2) == cd); end
-    set(h.specDet, 'XData', (detBin(md) - 0.5).' * dR / 1e3, 'YData', dBall(sub2ind(size(dBall), detBin(md), cd * ones(numel(md), 1))).', ...
+    if ~isempty(detBin), md = find(rd.dets(:, 2) == cutDoppler); end
+    set(h.specDet, 'XData', (detBin(md) - 0.5).' * dR / 1e3, 'YData', dBall(sub2ind(size(dBall), detBin(md), cutDoppler * ones(numel(md), 1))).', ...
         'Visible', 'on');
-    set(h.rdCut, 'XData', view(1:2), 'YData', [1 1] * vel(cd), 'Visible', 'on');
+    set(h.rdCut, 'XData', view(1:2), 'YData', [1 1] * vel(cutDoppler), 'Visible', 'on');
     xlabel(h.specAx, 'Range [km]');
     set(h.specTitle, 'String', sprintf('Range profile at %.1f m/s (Doppler bin %d, %s), circles: detections', ...
-        vel(cd), cd, src));
+        vel(cutDoppler), cutDoppler, src));
 else
     x = vel;  y = dBall(cb, :);
     lowX = full(3:4);
@@ -547,7 +547,7 @@ for i = 1:size(S.rdPins, 1)
             'Color', 'w', 'BackgroundColor', [0.05 0.2 0.05], 'EdgeColor', [0.3 0.9 0.3], 'FontSize', 8, ...
             'VerticalAlignment', 'top', 'Margin', 3, 'HitTest', 'off');
     end
-    onCut = (strcmp(S.opt.rdLower, 'range') && d == cd) || (~strcmp(S.opt.rdLower, 'range') && b == cb);
+    onCut = (strcmp(S.opt.rdLower, 'range') && d == cutDoppler) || (~strcmp(S.opt.rdLower, 'range') && b == cb);
     if onCut && ~isnan(dBall(b, d))
         lx = py;  if strcmp(S.opt.rdLower, 'range'), lx = px; end
         ly = dBall(b, d);
@@ -561,22 +561,22 @@ for i = 1:size(S.rdPins, 1)
 end
 end
 
-function [cb, cd, src] = rd_cut(S, rd, b0, b1)
+function [cb, cutDoppler, src] = rd_cut(S, rd, b0, b1)
 % The cell of the cut: under the cursor, else the selected one, else the strongest detection
 % (else the strongest cell).
 if ~isempty(rd.dets)
     [~, i] = max(rd.dets(:, 3));
-    cb = floor(rd.dets(i, 1) / rd.dR_m) + 1;  cd = rd.dets(i, 2);
+    cb = floor(rd.dets(i, 1) / rd.dR_m) + 1;  cutDoppler = rd.dets(i, 2);
 else
     P = rd.P;  P(isnan(P)) = -Inf;
     [~, i] = max(P(:));
-    [cb, cd] = ind2sub(size(P), i);
+    [cb, cutDoppler] = ind2sub(size(P), i);
 end
 src = 'strongest peak';
-if ~isempty(S.rdSel), cb = S.rdSel(1);  cd = S.rdSel(2);  src = 'selected cell'; end
-if ~isempty(S.rdCursorBin), cb = S.rdCursorBin;  cd = S.rdCursorD;  src = 'cursor'; end
+if ~isempty(S.rdSel), cb = S.rdSel(1);  cutDoppler = S.rdSel(2);  src = 'selected cell'; end
+if ~isempty(S.rdCursorBin), cb = S.rdCursorBin;  cutDoppler = S.rdCursorD;  src = 'cursor'; end
 cb = min(max(cb, b0), b1);
-cd = min(max(cd, 1), numel(rd.vel_mps));
+cutDoppler = min(max(cutDoppler, 1), numel(rd.vel_mps));
 end
 
 function txt = rd_cell_text(rd, b, d)
@@ -651,8 +651,8 @@ end
 function [b, d] = low_cell(S, rd, k)
 % The cell of point k (range bin or Doppler bin) of the plot below the map.
 cols = find(any(~isnan(rd.P), 2));
-[cb, cd] = rd_cut(S, rd, cols(1), cols(end));
-if strcmp(S.opt.rdLower, 'range'), b = k;  d = cd; else, b = cb;  d = k; end
+[cb, cutDoppler] = rd_cut(S, rd, cols(1), cols(end));
+if strcmp(S.opt.rdLower, 'range'), b = k;  d = cutDoppler; else, b = cb;  d = k; end
 end
 
 function [ax, view] = rd_axes(S, which)
@@ -879,22 +879,26 @@ end
 
 function show_timing(S)
 % Mean time per PRI of every block, of the console output and of the display in the panel.
-% The labels are at most 15 characters, so the value column stays inside the panel.
+% Allow 17 characters for "Pulse compression" and 9 for each value.
 % (Also while the display is paused: the processing goes on.)
 if ~isempty(S.pending), S.data = S.pending; end
 us = S.data.timing_us;
 if isempty(us), return; end
-names = {'DBF', 'Matched filter', 'MTI (clutter)', 'Doppler FFT+NCI', compact_label(['CFAR ' S.sys.cfar.label]), ...
+names = {'DBF', 'Pulse compression', 'MTI (clutter)', 'Doppler FFT+NCI', compact_label(['CFAR ' S.sys.cfar.label]), ...
          'Peak interp.', 'Plot extractor', tracker_label(S.sys.track), ...
          'Console output', 'Display (PPI)'};
 if numel(us) == 9, names(6) = []; end                       % (block times without the peak interpolation)
+if numel(us) == 11                                          % optional SLC time, after pulse compression
+    names = [names(1:2), {'SLC'}, names(3:end)];
+    us = us([1 2 11 3:10]);
+end
 n = min(numel(us), numel(names));
 rows = cell(1, n + 3);
 rows{1} = 'Mean time per PRI [us]';
 for i = 1:n
-    rows{i+1} = sprintf('%-15s%9.1f', names{i}(1:min(end, 15)), us(i));
+    rows{i+1} = sprintf('%-17s%9.1f', names{i}, us(i));
 end
-rows{n+2} = sprintf('%-15s%9.1f', 'Total', sum(us(1:n)));       % incl. console and display
+rows{n+2} = sprintf('%-17s%9.1f', 'Total', sum(us(1:n)));       % incl. console and display
 if isfield(S.data, 'timingPris') && ~isempty(S.data.timingPris)
     rows{n+3} = sprintf('over the last %d PRIs', S.data.timingPris);
 else

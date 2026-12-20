@@ -1,9 +1,9 @@
 function [y, st] = sidelobe_canceller(st, main, aux, mainTrain, auxTrain, slc)
-%SIDELOBE_CANCELLER  Adaptive sidelobe canceller after the DBF (one sub-pulse of one PRI).
+%SIDELOBE_CANCELLER  Adaptive sidelobe canceller after pulse compression (one sub-pulse of one PRI).
 %   [y, st] = SIDELOBE_CANCELLER(st, main, aux, mainTrain, auxTrain, slc) subtracts the
 %   auxiliary elements from every main channel (the beams of the DBF, or the single element):
 %       y(b, :) = main(b, :) - w_b' * aux
-%   main [nBeams x n], aux [nAux x n]: the pulse compression input of the main channels and of
+%   main [nBeams x nRange], aux [nAux x nRange]: the pulse compression output of the main channels and of
 %   the auxiliary elements; mainTrain [nBeams x K], auxTrain [nAux x K]: the training samples
 %   (setup_radar.m: wv.slcTrainIdx), in the order of the samples. The weights W = [w_1 ... w_nBeams]
 %   [nAux x nBeams] minimise the residual |main - W' * aux|^2 over the training samples:
@@ -56,8 +56,10 @@ switch slc.method
         d = 10^(slc.nlmsLoading_dB/10) * Pn;                  % leak (loading)
         for k = 1:K
             a = A(:, k);
+            den = slc.nlmsEps + real(a' * a);
+            if den == 0, continue; end                       % silent auxiliary cell with nlmsEps = 0 (as in C)
             e = M(:, k) - W' * a;                             % [nB x 1] errors of all beams
-            W = W + (slc.nlmsMu / (slc.nlmsEps + real(a' * a))) * (a * e' - d * W);
+            W = W + (slc.nlmsMu / den) * (a * e' - d * W);
         end
         st.W = W;
 end

@@ -72,8 +72,8 @@ typedef struct {
     int     compression;   /* COMPRESSION_MATCHED or COMPRESSION_MISMATCH (information)  */
     int     nChips;        /* phase code: chips (0 for LFM)                           */
     int     mfShift;       /* samples by which the mismatch filter peaks earlier (0; < 0: later) */
-    int     slcTrainFirst; /* SLC training samples: DDC samples slcTrainFirst ... + slcTrainCount - 1 */
-    int     slcTrainCount; /* (0-based, inside the receive interval; 0 without the SLC)                */
+    int     slcTrainFirst; /* first compressed training cell plus rxFirst, 0-based */
+    int     slcTrainCount; /* number of compressed training cells (0 without the SLC) */
     int     mtiCells;      /* range cells 0 ... mtiCells-1 get the clutter filter (range_m <=
                               mtiMaxRange_m); the others pass it unfiltered (newest pulse) */
     int     nPulse;        /* the transmitted pulse at the DDC rate (for the tests)    */
@@ -101,7 +101,7 @@ typedef struct {
     int     nBeams;        /* elevation beams (1 when DBF is disabled)                */
     int     dbfEnabled;    /* 0 with a single element                                 */
     float  *wRe, *wIm;     /* DBF matrix, row-major [nBeams x nChUsed]: beam b = sum_k w[b*nChUsed+k]*x[chDbf[k]] */
-    /* sidelobe canceller after the DBF (cfg.slc; optional in the file: off): every beam minus the
+    /* sidelobe canceller after pulse compression (cfg.slc; optional in the file: off): every beam minus the
      * auxiliary elements with adaptive weights, y_b = beam_b - w_b^H x_aux, the weights from the
      * training samples of every PRI (PulseConfig slcTrainFirst / slcTrainCount) */
     int     slcEnabled;
@@ -287,14 +287,15 @@ typedef struct {
     int16_t *iq;             /* I,Q pairs, channel after channel:
                                 I = iq[2*(ch*nSamples + n)], Q = iq[2*(ch*nSamples + n) + 1] */
     size_t   capacity;       /* allocated int16 values in iq (managed by udp_input)   */
-    /* VBDR stream (format UDP_FORMAT_VBDR): pulseNumber = stream number, az_deg, nSamples, nCh = 4
-     * and the fields below come from the stream; vbdr_complete_pri() derives the others (time,
-     * scan, stagger index, DDC rate and layout) from the stream and the configuration */
+    /* TVR VBDR: pulseNumber is the frame number. Only subchannel 0 is
+     * a radar channel (nCh = 1). The real IF samples are separate. */
     int      format;         /* UDP_FORMAT_RDDC or UDP_FORMAT_VBDR                    */
-    uint16_t prfNumber;      /* PRF number of the system parameters                   */
+    uint16_t prfNumber, codeIndex, rfIndex;  /* TVR system parameters                 */
     double   prevPrt_s;      /* previous PRT (the PRI before this one)                */
-    double   curPrt_s;       /* current PRT (this PRI)                                */
-    uint32_t loss;           /* "Loss=" of the label: packets the board lost so far   */
+    double   curPrt_s;       /* estimated from configuration by vbdr_complete_pri()   */
+    int      nSpectrum;
+    const int16_t *spectrum; /* nSpectrum real IF samples at 120 MHz, stored after
+                                the I,Q data in the same allocation. Do not free.    */
 } PriData;
 
 /* State of vbdr_complete_pri() (zero-initialised before the first PRI). */
@@ -307,10 +308,12 @@ typedef struct {
     uint32_t scan;
     uint64_t missing;        /* streams that never arrived (gaps of the stream numbers) */
 } VbdrTiming;
+/* Check a TVR frame before associating it with the current configuration. */
+int vbdr_matches_config(const RadarConfig *cfg, const PriData *pri);
 /* Completes a PRI of the VBDR stream: PRI start time from the sum of the PRTs (the first PRI at
  * 0; streams that never arrived, found from the stream numbers, are estimated with the stagger
  * sequence or the last PRT), scan number from the azimuth wrap (first scan 1), stagger index from
- * the current PRT (staggered PRF: the position in cfg->priSequence_s; scan-to-scan PRF: the PRF of
+ * the previous PRT (staggered PRF: the position in cfg->priSequence_s; scan-to-scan PRF: the PRF of
  * the scan), DDC rate, time of the first sample and the receive intervals of the configuration. */
 void vbdr_complete_pri(VbdrTiming *st, const RadarConfig *cfg, PriData *pri);
 
@@ -321,7 +324,6 @@ typedef struct {
     uint64_t foreign;        /* datagrams with a wrong magic number or size           */
     uint64_t prisComplete;   /* PRIs delivered                                        */
     uint64_t prisIncomplete; /* PRIs dropped because packets were missing             */
-    uint32_t boardLoss;      /* VBDR: "Loss=" of the newest label (packets the board lost) */
 } UdpStats;
 
 /* Opens the UDP input on 'port' (all interfaces). recordPath (may be NULL)
@@ -329,9 +331,9 @@ typedef struct {
  * datagrams from such a file instead of the network. Returns NULL on error
  * (message in err). */
 UdpInput *udp_input_open(int port, const char *recordPath, const char *replayPath, char *err, size_t errLen);
-/* The packet format: UDP_FORMAT_RDDC (default) or UDP_FORMAT_VBDR (VBDR board: a stream of N packets
- * with a 28-byte label per PRI, CH1 & CH2 in the first half, CH3 & CH4 in the second; the PRIs have
- * 4 channels, complete them with vbdr_complete_pri()). Call before the first udp_input_next(). */
+/* UDP_FORMAT_RDDC (default) or UDP_FORMAT_VBDR (TVR: one IQ packet and one
+ * spectroscopy packet per PRF, complete with vbdr_complete_pri()).
+ * Call before the first udp_input_next(). */
 void udp_input_set_format(UdpInput *in, int format);
 /* Waits for the next complete PRI. Returns 1 when 'pri' was filled, 0 on
  * timeout, -1 at the end of a replay file or on an error. 'pri' must be
@@ -417,9 +419,9 @@ typedef struct {
 } RdMap;
 
 /* Profile of the selected beam (processor_set_profile): PROFILE_DBF the
- * beamformer output |x|^2 of both receive intervals, PROFILE_SLC the same after the
- * sidelobe canceller (only with cfg->slcEnabled), PROFILE_MF the pulse
- * compression output |y|^2 of both sub-pulses, joined like the video (short
+ * beamformer output |x|^2 of both receive intervals, PROFILE_MF the pulse
+ * compression output |y|^2 and PROFILE_SLC the same after cancellation
+ * (only with cfg->slcEnabled), joined like the video (short
  * pulse up to the first long-pulse range cell, then the long pulse). */
 enum { PROFILE_NONE = 0, PROFILE_DBF = 1, PROFILE_MF = 2, PROFILE_SLC = 3 };
 
@@ -436,8 +438,8 @@ typedef struct {
     int          nBeams, nRange, nfft;
     /* LOG_DBF:     beamformer output [nBeams][nSamples] (complex): the pulse compression input,
      *              DDC samples first ... first+nSamples-1 (0-based; zero outside the receive window)
-     * LOG_SLC:     the same after the sidelobe canceller (only with cfg->slcEnabled)
      * LOG_MF:      pulse compression output [nBeams][nRange] (complex)
+     * LOG_SLC:     the same after the sidelobe canceller (only with cfg->slcEnabled)
      * LOG_DOPPLER: range-Doppler power after the noise-gain equalisation [nfft][nBeams][nRange]
      *              (im = NULL), Doppler axis dopFreq_Hz */
     int          nSamples, first;
@@ -711,8 +713,8 @@ void ppi_post_timing(const ProcessorTiming *timing, const char *detectionName, c
 enum { BOARD_MODE = 0, BOARD_CODE, BOARD_F1, BOARD_F2, BOARD_STAGGER, BOARD_OPMODE,
        BOARD_STC_MAIN, BOARD_STC_J1, BOARD_STC_J2, BOARD_STC_J3,
        BOARD_GAIN_MAIN, BOARD_GAIN_J1, BOARD_GAIN_J2, BOARD_GAIN_J3,
-       BOARD_RPM, BOARD_EXT_TRIG, BOARD_N_ITEMS };
-int         board_item_address(int item);      /* 0x00, 0x01, 0x02, 0x03, 0x05, 0x28, 0x29 ... 0x30, 0x32, 0x31 */
+       BOARD_RPM, BOARD_RF, BOARD_EXT_TRIG, BOARD_N_ITEMS };
+int         board_item_address(int item);      /* TVR: MODE, CODE, RF, STAGGER (PRT index), OPMODE */
 const char *board_item_name(int item);         /* "Radar Mode", "Phase Code", ..., "STC Main", ... */
 const char *board_register_name(int address);  /* "Radar_Mode", "Code_index", ... ("unknown") */
 
@@ -733,7 +735,8 @@ int  board_link_exchange(BoardLink *l, int write, int address, int value, double
                          uint32_t *returned);
 void board_link_close(BoardLink *l);
 
-/* The simulator as the board: listens on 'port', answers to replyHost:replyPort. board_sim_poll()
+/* Simulator: NULL replyHost selects TVR and replies to the sender. The RDDC simulator uses
+ * its explicit replyHost:replyPort and extended register map. board_sim_poll()
  * answers the commands that arrived (never waits; wait_ms > 0: waits up to that long for the
  * first one) and returns how many; *written (may be NULL) gets a bit per address written
  * (written[addr / 32] bit addr % 32, 8 words). The registers start with regs[256]. */
@@ -772,6 +775,7 @@ typedef struct {
     int      activeMode;               /* cfg.modes.active                                     */
     int      fcMin_MHz, fcMax_MHz;     /* cfg.fcMin_Hz, cfg.fcMax_Hz                            */
     int      nOperationModes, operationMode, sendRpm;
+    int      tvr;                      /* TVR VBDR: five registers, zero-based indices, shared RF */
     char     host[64];                 /* cfg.board: host, port, replyPort, timeout_s, retries   */
     int      port, replyPort;
     double   timeout_s;

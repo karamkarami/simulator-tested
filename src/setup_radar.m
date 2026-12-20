@@ -47,7 +47,11 @@ if isfield(cfg.rx, 'nChannelsUsed')
     error(['cfg.rx.nChannelsUsed was replaced by cfg.rx.nChannelsUsedDbf (the numbers of the DBF ', ...
            'elements, e.g. 1:4 for the first 4) and cfg.rx.nChannelsUsedSlc (the auxiliary elements of the SLC).']);
 end
-sys.chDbf = channel_list(cfg.rx, 'nChannelsUsedDbf', sys.nCh, 1:sys.nCh);
+defaultDbf = 1:sys.nCh;
+if isfield(cfg, 'udp') && isfield(cfg.udp, 'format') && strcmpi(cfg.udp.format, 'vbdr')
+    defaultDbf = 1;    % TVR provides a single complex baseband signal
+end
+sys.chDbf = channel_list(cfg.rx, 'nChannelsUsedDbf', sys.nCh, defaultDbf);
 sys.chSlc = channel_list(cfg.rx, 'nChannelsUsedSlc', sys.nCh, zeros(1, 0));
 if any(ismember(sys.chSlc, sys.chDbf))
     error(['cfg.rx.nChannelsUsedSlc and cfg.rx.nChannelsUsedDbf have the element(s) %s in common: an ', ...
@@ -335,7 +339,10 @@ if sys.ddcRecord.manual
     for i = 1:2
         nm = {'short', 'long'};
         iv = rxIv.(nm{i});
-        if sys.pulseOn(i) && rxSet.(nm{i})(2) && iv(2) > recEnd - halfSpan + 1e-12
+        % TVR single pulse has a nominal gate extending beyond the IQ record.
+        % The intersection below includes only samples present in that record.
+        clip = isfield(cfg.rx, 'clipToRecord') && cfg.rx.clipToRecord;
+        if sys.pulseOn(i) && rxSet.(nm{i})(2) && iv(2) > recEnd - halfSpan + 1e-12 && ~clip
             error(['cfg.wave.%s.rxEnd_s = %.2f us is after the last DDC sample of the manual record ', ...
                    '(%.2f us: cfg.rx.nDdc, cfg.rx.ddcT0_s).'], nm{i}, iv(2)*1e6, (recEnd - halfSpan)*1e6);
         end
@@ -511,22 +518,19 @@ for i = 1:2
     sys.wave.(names{i}) = wv;
 end
 
-%% Sidelobe canceller: training samples of every sub-pulse (DDC samples of its receive window)
-% The last cfg.slc.trainCells samples of the receive window rxIdx, or those whose range (the range
-% of an echo starting at the sample, as the range axis) lies in cfg.slc.trainRange_m.<pulse>.
+%% Sidelobe canceller: training cells on the compressed range axis after handover
 for i = 1:2
     wv = sys.wave.(names{i});
     wv.slcTrainIdx = zeros(1, 0);
     if sys.slc.enable && wv.enable
-        rRx = c * (sys.tDdc(wv.rxIdx).' - 0.5/sys.fsOut - wv.tTx_s) / 2;     % range of every rx sample
         iv = sys.slc.trainRange_m.(names{i});
         if isempty(iv)
-            wv.slcTrainIdx = wv.rxIdx(max(1, end - sys.slc.trainCells + 1):end);
+            wv.slcTrainIdx = max(1, wv.nRange - sys.slc.trainCells + 1):wv.nRange;
         else
-            wv.slcTrainIdx = wv.rxIdx(rRx >= iv(1) & rRx <= iv(2));
+            wv.slcTrainIdx = find(wv.range_m >= iv(1) & wv.range_m <= iv(2));
             if isempty(wv.slcTrainIdx)
-                error(['cfg.slc.trainRange_m.%s = %s has no sample of the %s-pulse receive window ', ...
-                       '(%.2f ... %.2f km).'], names{i}, mat2str(iv), names{i}, rRx(1)/1e3, rRx(end)/1e3);
+                error(['cfg.slc.trainRange_m.%s = %s has no compressed %s-pulse range cell ', ...
+                       '(%.2f ... %.2f km).'], names{i}, mat2str(iv), names{i}, wv.range_m(1)/1e3, wv.range_m(end)/1e3);
             end
         end
     end
@@ -650,7 +654,7 @@ if 2*(c.guardDoppler + c.trainDoppler) + 1 > nfftMin
 end
 
 %% VBDR stream and board settings (cfg.udp.format, cfg.udp.vbdr, cfg.board, cfg.fcMin_Hz / fcMax_Hz)
-sys.vbdr = vbdr_setup(cfg, sys.nDdc, [sys.chDbf, sys.chSlc]);
+sys.vbdr = vbdr_setup(cfg, sys, priMin);
 
 %% Tracking
 sys.track = track_setup(cfg, sys);

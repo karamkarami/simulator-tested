@@ -278,23 +278,25 @@ int main(int argc, char **argv)
     {   /* the raw outputs offered (ppi_set_raw_outputs): SLC out only with the SLC, DBF out only with the DBF */
         ppi_set_raw_outputs(1, 1);
         PpiWindow ws(60e3, nullptr);
-        check(ws.modeBox()->count() == 7 && ws.modeBox()->itemText(5).startsWith("SLC out") &&
-              ws.modeBox()->itemText(6).startsWith("MF out"), "with the SLC: the box lists SLC out between DBF out and MF out");
-        ws.modeBox()->setCurrentIndex(5);
+        check(ws.modeBox()->count() == 7 && ws.modeBox()->itemText(5).startsWith("MF out") &&
+              ws.modeBox()->itemText(6).startsWith("SLC out"), "the box lists SLC out after MF out");
+        ws.modeBox()->setCurrentIndex(6);
         int bm = -1;
         check(ws.ppi().displayMode() == DisplayMode::SlcOut && ppi_profile_wanted(&bm) == PROFILE_SLC,
               "the box selects SLC out: the profile of the SLC output wanted");
         send_key(ws.ppi(), Qt::Key_D, "d");
         ws.refresh();
-        check(ws.ppi().displayMode() == DisplayMode::MfOut && ws.modeBox()->currentIndex() == 6, "key D: from SLC out to MF out");
+        check(ws.ppi().displayMode() == DisplayMode::Plots && ws.modeBox()->currentIndex() == 0, "key D: SLC out to plots");
         ws.modeBox()->setCurrentIndex(4);
         send_key(ws.ppi(), Qt::Key_D, "d");
-        check(ws.ppi().displayMode() == DisplayMode::SlcOut, "key D: from DBF out to SLC out");
+        check(ws.ppi().displayMode() == DisplayMode::MfOut, "key D: from DBF out to MF out");
+        send_key(ws.ppi(), Qt::Key_D, "d");
+        check(ws.ppi().displayMode() == DisplayMode::SlcOut, "key D: from MF out to SLC out");
         ws.modeBox()->setCurrentIndex(0);
         ppi_set_raw_outputs(0, 1);
         PpiWindow wn(60e3, nullptr);
         check(wn.modeBox()->count() == 6 && wn.modeBox()->findData((int)DisplayMode::DbfOut) < 0 &&
-              wn.modeBox()->findData((int)DisplayMode::SlcOut) == 4, "without the DBF (one main element): no DBF out, SLC out");
+              wn.modeBox()->findData((int)DisplayMode::SlcOut) == 5, "without the DBF (one main element): no DBF out, SLC out");
         wn.modeBox()->setCurrentIndex(0);
         ppi_set_raw_outputs(1, 0);
         PpiWindow wd(60e3, nullptr);
@@ -308,6 +310,7 @@ int main(int argc, char **argv)
         ppi_post_plot(&t);
         ppi_post_antenna(50.0, 7.1, 1);
         win.refresh();
+        QApplication::processEvents();  /* finish the window layout before mapping screen coordinates */
         const QPointF gt = ground(t);
         send_mouse(win.ppi(), QEvent::MouseMove, win.ppi().screenOf(gt.x(), gt.y()) + QPointF(2, 1), Qt::NoButton);
         QApplication::processEvents();
@@ -340,7 +343,9 @@ int main(int argc, char **argv)
     ppi_post_timing(&tm, "CFAR 1-D range", "Tracking 3-D CV with a long name");
     win.refresh();
     const QString timing = win.timingText();
-    auto row = [](const char *name, double us) { return QStringLiteral("%1%2").arg(QString(name), -15).arg(us, 9, 'f', 1); };
+    auto row = [](const char *name, double us) { return QStringLiteral("%1%2").arg(QString(name), -17).arg(us, 9, 'f', 1); };
+    check(timing.contains(row("Pulse compression", 340.0)) && !timing.contains("SLC"),
+          "the full pulse compression label and time without an SLC");
     check(timing.contains("Doppler FFT+NCI") && timing.contains("980.0") && timing.contains(row("CFAR 1D range", 760.0)) &&
           timing.contains(row("Peak interp.", 7.0)) && timing.contains(row("Tracking 3D CV.", 4.0)) &&
           timing.contains(row("Total", 2362.0)), "mean block times per PRI in the panel (labels shortened)");
@@ -352,7 +357,7 @@ int main(int argc, char **argv)
     {
         int longest = 0;
         for (const QString &l : timing.split(QChar('\n')).mid(0, 12)) longest = std::max(longest, (int)l.length());
-        check(longest <= 24, "every timing row fits in 24 characters (the value is not pushed out)");
+        check(longest <= 26, "every timing row fits in 26 characters (the value is not pushed out)");
     }
     win.grab();                                          /* draws the PPI in the GUI thread */
     tm.pris = 1200;  tm.cfar_ms += 400.0;                /* 200 more PRIs, the CFAR block slower */
@@ -360,12 +365,23 @@ int main(int argc, char **argv)
     win.refresh();
     const QString timing2 = win.timingText();
     const int iGui = timing2.indexOf("PPI draw (GUI)");
-    check(iGui >= 0 && timing2.mid(iGui + 15, 9).trimmed().toDouble() > 0.0, "the drawing time of the GUI is counted");
+    check(iGui >= 0 && timing2.mid(iGui + 17, 9).trimmed().toDouble() > 0.0, "the drawing time of the GUI is counted");
     check(timing2.contains(row("CFAR 1D range", 2000.0)) && timing2.contains(row("Total", 2000.0)) &&
           timing2.contains("last 200 of 1200 PRIs") && timing2.contains("not in Total") &&
           timing2.contains("Logging (copy)") && timing2.contains("Log writer"),
           "the times are the means over the PRIs since the last update (GUI drawing not in Total)");
     check(win.cfarInfo().contains("CFAR 1-D range: 17.50 dB"), "the CFAR line names the method");
+    ppi_set_raw_outputs(1, 1);
+    tm.pris += 100;
+    tm.mf_ms += 31.0;
+    tm.slc_ms += 6.0;
+    ppi_post_timing(&tm, "CFAR 1-D range", "Track 3D CV");
+    win.refresh();
+    const QStringList timingRows = win.timingText().split(QChar('\n'));
+    check(timingRows.size() >= 4 && timingRows[1] == row("Pulse compression", 310.0) &&
+          timingRows[2] == row("SLC", 60.0) && timingRows[3].startsWith("MTI"),
+          "panel shows pulse compression before SLC, then MTI, with separate times");
+    ppi_set_raw_outputs(1, 0);
 
     /* tracks: hollow triangles around their plot, checkbox, deletion */
     PpiWidget &pw = win.ppi();
@@ -977,6 +993,26 @@ int main(int argc, char **argv)
             board_control_stop(bc);
         }
         board_sim_close(sim);
+        if (okInfo) {
+            /* The TVR map exposes a shared RF setting, zero-based indices and no auxiliary controls. */
+            bi.tvr = 1;
+            BoardControl *bc = board_control_start(&bi, 1, &board_mode_info(&bi, 1)->defaults, err, sizeof err);
+            check(bc != nullptr, "TVR board control opens in mode 1");
+            if (bc) {
+                ppi_set_board_control(bc);
+                PpiWindow bw(150e3, nullptr);
+                bw.refresh();
+                check(bw.boardCombo(BOARD_MODE)->count() == 2 && bw.boardCombo(BOARD_OPMODE)->count() == 2 &&
+                      bw.boardCombo(BOARD_OPMODE)->itemData(0).toInt() == 0 &&
+                      bw.boardCombo(BOARD_STAGGER)->currentText() == "0" &&
+                      !bw.boardCombo(BOARD_STC_MAIN) && !bw.boardCombo(BOARD_GAIN_J1),
+                      "TVR mode, operation and PRT choices");
+                check(bw.boardCarrier(0)->isEnabled() && bw.boardCarrier(0)->value() == 170 && !bw.boardCarrier(1),
+                      "TVR single pulse uses the one RF control");
+                ppi_set_board_control(nullptr);
+                board_control_stop(bc);
+            }
+        }
     }
     std::printf(failures ? "%d FAILURE(S)\n" : "PASS\n", failures);
     return failures ? 1 : 0;

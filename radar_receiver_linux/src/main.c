@@ -4,7 +4,7 @@
  *   radar_receiver [options]
  *     --config FILE          receiver configuration from export_receiver_config.m
  *                            (default config/radar_config.bin)
- *     --port N               UDP port of the DDC stream (default 50000)
+ *     --port N               UDP port of the DDC stream (RDDC 50000, TVR VBDR 7121)
  *     --format rddc|vbdr     packet format of the DDC stream (default: of the configuration,
  *                            cfg.udp.format): 'rddc' or 'vbdr' (the VBDR board, README)
  *   Radar Settings of the PPI (tab Controls; the VBDR board, README "VBDR stream and board control"):
@@ -20,10 +20,10 @@
  *     --ppi-show MODE        PPI shows 'plots' (default, after the plot extractor),
  *                            'detections' (CFAR detections before it), 'both' or
  *                            'video' (DDC output averaged over the DBF elements), 'dbf'
- *                            (DBF output of the selected beam; only with the DBF), 'slc'
- *                            (sidelobe canceller output of the selected beam; only with
- *                            the SLC) or 'mf' (pulse compression output of the selected beam)
- *     --ppi-beam N           beam shown by dbf / slc / mf and the range-Doppler tab (1 ... beams, default 1)
+ *                            (DBF output, only with DBF), 'mf' (pulse compression output
+ *                            before SLC) or 'slc' (compressed beam after cancellation,
+ *                            only with SLC)
+ *     --ppi-beam N           beam shown by dbf / mf / slc and the range-Doppler tab (1 ... beams, default 1)
  *     --ppi-tab TAB          tab at the start: 'ppi' (default) or 'rd' (range-Doppler map + small PPI)
  *     --ppi-rd-rate HZ       range-Doppler maps per second of the tab (default cfg.display.rdRate_Hz)
  *     --ppi-rd-plot P        plot below the range-Doppler map: 'spectrum' (default) or 'range' (profile)
@@ -65,6 +65,7 @@
  *     --mlock                lock the memory of the process (no page faults)
  */
 #include "radar_rx.h"
+#include "vbdr.h"
 
 #ifndef RADAR_SOURCE_DIR
 #  define RADAR_SOURCE_DIR "."
@@ -145,7 +146,7 @@ static int parse_options(int argc, char **argv, Options *o)
 {
     memset(o, 0, sizeof(*o));
     o->configPath = "config/radar_config.bin";
-    o->port = 50000;
+    o->port = -1;                                   /* default depends on the loaded UDP format */
     o->baud = 921600;
     o->serialContent = "detections";
     o->plotsCsv = "plots.csv";
@@ -243,9 +244,9 @@ static int parse_options(int argc, char **argv, Options *o)
         return -1;
     }
     o->logMask = LOG_DDC | LOG_DETECTION;
-    if (o->logBlocks) {                                  /* ddc,dbf,slc,mf,doppler,detection */
+    if (o->logBlocks) {                                  /* ddc,dbf,mf,slc,doppler,detection */
         static const struct { const char *name; int bit; } blocks[7] = {
-            { "ddc", LOG_DDC }, { "dbf", LOG_DBF }, { "slc", LOG_SLC }, { "mf", LOG_MF }, { "doppler", LOG_DOPPLER },
+            { "ddc", LOG_DDC }, { "dbf", LOG_DBF }, { "mf", LOG_MF }, { "slc", LOG_SLC }, { "doppler", LOG_DOPPLER },
             { "detection", LOG_DETECTION }, { "screen", LOG_SCREEN } };
         o->logMask = 0;
         const char *s = o->logBlocks;
@@ -255,7 +256,7 @@ static int parse_options(int argc, char **argv, Options *o)
             for (int i = 0; i < 7; i++)
                 if (n == strlen(blocks[i].name) && !strncmp(s, blocks[i].name, n)) { o->logMask |= blocks[i].bit; found = 1; }
             if (!found && n > 0) {
-                fprintf(stderr, "--log-blocks: unknown block '%.*s' (ddc, dbf, slc, mf, doppler, detection, screen)\n", (int)n, s);
+                fprintf(stderr, "--log-blocks: unknown block '%.*s' (ddc, dbf, mf, slc, doppler, detection, screen)\n", (int)n, s);
                 return -1;
             }
             s += n + (s[n] == ',');
@@ -290,6 +291,7 @@ static void apply_options(App *app, RadarConfig *cfg)
     app->detArc_deg = cfg->rate_dps * cfg->meanPri_s * cfg->updateEvery;
 }
 
+#ifdef RADAR_WITH_QT
 /* Doppler axis of the range-Doppler tab [m/s] (the long pulse, else the short one). */
 static void rd_axis(const RadarConfig *cfg, double *v0, double *v1)
 {
@@ -302,6 +304,7 @@ static void rd_axis(const RadarConfig *cfg, double *v0, double *v1)
         *v1 = v > *v1 ? v : *v1;
     }
 }
+#endif
 
 /* ------------------------------------------------------------------------ */
 /* Callbacks of the processor                                               */
@@ -557,9 +560,9 @@ static void print_timing(const App *app, const Processor *proc, const UdpInput *
     fprintf(stderr, "\nPRIs processed: %llu (%llu CPI updates) in %.1f s; datagrams %llu, foreign %llu, "
             "incomplete PRIs %llu\n", (unsigned long long)t.pris, (unsigned long long)t.updates, wall_s,
             (unsigned long long)u.datagrams, (unsigned long long)u.foreign, (unsigned long long)u.prisIncomplete);
-    fprintf(stderr, "Processing time per PRI: %.3f ms (DBF %.3f, SLC %.3f, MF %.3f, MTI %.3f, Doppler %.3f, "
+    fprintf(stderr, "Processing time per PRI: %.3f ms (DBF %.3f, pulse compression %.3f, SLC %.3f, MTI %.3f, Doppler %.3f, "
             "CFAR+pruning %.3f, peak interpolation %.3f, extraction %.3f, tracking %.3f)\n", t.total_ms / n,
-            t.dbf_ms / n, t.slc_ms / n, t.mf_ms / n, t.mti_ms / n, t.doppler_ms / n, t.cfar_ms / n, t.interp_ms / n,
+            t.dbf_ms / n, t.mf_ms / n, t.slc_ms / n, t.mti_ms / n, t.doppler_ms / n, t.cfar_ms / n, t.interp_ms / n,
             t.extract_ms / n, t.track_ms / n);
     fprintf(stderr, "Output per PRI: console %.3f ms, display (PPI calls) %.3f ms, logging (copies) %.3f ms\n", t.console_ms / n,
             t.display_ms / n, t.log_ms / n);
@@ -605,6 +608,7 @@ static void report_cfar(App *app, const Processor *proc, double default_dB, int 
 #endif
 }
 
+#ifdef RADAR_WITH_QT
 /* Labels of the CFAR and tracking rows of the timing panel (15 characters). */
 static void block_names(const RadarConfig *cfg, char *det, size_t detLen, char *trk, size_t trkLen)
 {
@@ -629,6 +633,7 @@ static void start_board(App *app)
         free(bi);
         return;
     }
+    bi->tvr = app->cfg.udpFormat == UDP_FORMAT_VBDR;   /* includes --format and binary configs */
     ModeSettings cur;
     board_settings_of_config(bi, &app->cfg, &cur);
     app->board = board_control_start(bi, app->cfg.radarMode, &cur, err, sizeof err);
@@ -640,6 +645,7 @@ static void start_board(App *app)
     }
     free(bi);
 }
+#endif
 
 typedef struct { App *app; RadarConfig *next; } SwapArg;
 
@@ -650,6 +656,21 @@ static void swap_config(void *arg)                 /* (the logger's writer is id
     a->app->cfg = *a->next;
 }
 
+/* Also check --format vbdr overrides of configurations exported for RDDC. */
+static int valid_input_config(const RadarConfig *cfg)
+{
+    if (cfg->udpFormat != UDP_FORMAT_VBDR) return 1;
+    const int dual = cfg->radarMode == 0;
+    if ((dual || cfg->radarMode == 1) && cfg->chNeeded == 1 && cfg->pulse[PULSE_LONG].enable &&
+        cfg->pulse[PULSE_SHORT].enable == dual && cfg->nDdc == (dual ? VBDR_DUAL_IQ : VBDR_SINGLE_IQ) &&
+        vbdr_ddc_ok(cfg->nDdc, cfg->fsOut_Hz, cfg->ddcT0_s))
+        return 1;
+    fprintf(stderr, "TVR VBDR requires only element 1 and mode 0 (dual, %d IQ samples) or mode 1 "
+            "(single long, %d IQ samples). Check the 2 MHz DDC timing and DBF/SLC elements.\n",
+            VBDR_DUAL_IQ, VBDR_SINGLE_IQ);
+    return 0;
+}
+
 /* A new radar mode (or code, stagger pair, rotation speed, carrier) from the Radar Settings: the
  * open plots are closed, the processing starts again with the new configuration. Returns the new
  * processor (the old one when the new configuration cannot be used). */
@@ -657,9 +678,8 @@ static Processor *change_config(App *app, Processor *proc, RadarConfig *next, in
                                 int threads)
 {
     apply_options(app, next);
-    if (next->udpFormat == UDP_FORMAT_VBDR && next->chNeeded > 4) {
-        fprintf(stderr, "Radar Settings: mode %d uses the element %d, the VBDR stream carries 4: not used\n", mode,
-                next->chNeeded);
+    if (!valid_input_config(next)) {
+        fprintf(stderr, "Radar Settings: mode %d not used\n", mode);
         radar_config_free(next);
         return proc;
     }
@@ -691,6 +711,7 @@ static int worker(void *arg)
     udp_input_set_format(in, app->cfg.udpFormat);
     VbdrTiming vbdrTiming;                                 /* VBDR: time, scan and stagger of the PRIs */
     memset(&vbdrTiming, 0, sizeof vbdrTiming);
+    uint64_t wrongVbdrConfig = 0;
     /* real time (Linux): the processing thread gets its priority and CPUs before
      * the OpenMP workers exist, so they inherit them */
     char rtErr[512];
@@ -719,7 +740,7 @@ static int worker(void *arg)
 #ifdef RADAR_WITH_QT
     char detName[48], trackName[64];
     block_names(&app->cfg, detName, sizeof detName, trackName, sizeof trackName);
-    double lastTiming = 0.0;
+    double lastTiming = 0.0, lastLogStatus = 0.0;
     VideoLayout video;                       /* raw video of the PPI (made when first shown) */
     memset(&video, 0, sizeof video);
     float *videoRow = NULL;
@@ -776,7 +797,6 @@ static int worker(void *arg)
     const int skipAbove = app->opt.queue / 4 > 2 ? app->opt.queue / 4 : 2;
     const double t0 = now_seconds();
     double lastData = 0;                                        /* 0: no PRI yet */
-    double lastLogStatus = 0;
     while (!g_stop) {
 #ifdef RADAR_WITH_QT
         if (app->opt.ppi) {                                     /* Start / Stop logging in the tab Controls */
@@ -833,7 +853,16 @@ static int worker(void *arg)
             continue;
         }
         lastData = now_seconds();
-        if (pri->format == UDP_FORMAT_VBDR) vbdr_complete_pri(&vbdrTiming, &app->cfg, pri);
+        if (pri->format == UDP_FORMAT_VBDR) {
+            if (!vbdr_matches_config(&app->cfg, pri)) {
+                if (++wrongVbdrConfig == 1)
+                    fprintf(stderr, "Ignoring TVR frames with a different mode, carrier or phase code. "
+                            "First mismatch: %d samples, %d MHz, code index %d.\n",
+                            pri->nSamples, 150 + pri->rfIndex, pri->codeIndex);
+                continue;
+            }
+            vbdr_complete_pri(&vbdrTiming, &app->cfg, pri);
+        }
 #ifdef RADAR_WITH_QT
         double request_dB;
         const double tReq = now_seconds();
@@ -853,7 +882,8 @@ static int worker(void *arg)
         }
 #endif
 #ifdef RADAR_WITH_QT
-        if (app->opt.ppi && ppi_video_wanted() && pri->nCh >= app->cfg.chNeeded && pri->nSamples >= app->cfg.nDdc) {
+        if (app->opt.ppi && ppi_video_wanted() && pri->nCh >= app->cfg.chNeeded &&
+            (pri->format == UDP_FORMAT_VBDR ? pri->nSamples == app->cfg.nDdc : pri->nSamples >= app->cfg.nDdc)) {
             const double tVideo = now_seconds();             /* the video of the PPI (display time) */
             if (!videoRow && video_layout_init(&video, &app->cfg, app->cfg.maxRange_m) == 0)
                 videoRow = malloc(sizeof(float) * (size_t)video.nBins);
@@ -907,12 +937,12 @@ static int worker(void *arg)
     processor_flush(proc, &cb);
     stop_log(app, proc);
     print_timing(app, proc, in, queueDrops, now_seconds() - t0);
-    if (app->cfg.udpFormat == UDP_FORMAT_VBDR) {
-        UdpStats us;
-        udp_input_stats(in, &us);
-        fprintf(stderr, "VBDR stream: %llu stream(s) never arrived or were dropped, board \"Loss=\" %u\n",
-                (unsigned long long)vbdrTiming.missing, (unsigned)us.boardLoss);
-    }
+    if (wrongVbdrConfig)
+        fprintf(stderr, "TVR VBDR: %llu frame(s) ignored due to different settings\n",
+                (unsigned long long)wrongVbdrConfig);
+    if (app->cfg.udpFormat == UDP_FORMAT_VBDR)
+        fprintf(stderr, "TVR VBDR: %llu frame(s) missing or dropped between received PRIs\n",
+                (unsigned long long)vbdrTiming.missing);
 #ifdef RADAR_WITH_QT
     if (app->opt.ppi) {
         ProcessorTiming tm;
@@ -963,13 +993,12 @@ int main(int argc, char **argv)
         fprintf(stderr, "configuration: %s\n", err);
         return 1;
     }
-    if (app.opt.format) app.cfg.udpFormat = !strcmp(app.opt.format, "vbdr") ? UDP_FORMAT_VBDR : UDP_FORMAT_RDDC;
-    if (app.cfg.udpFormat == UDP_FORMAT_VBDR && app.cfg.chNeeded > 4) {
-        fprintf(stderr, "configuration: the VBDR stream carries 4 channels, the configuration uses the element %d "
-                "(cfg.rx.nChannelsUsedDbf / nChannelsUsedSlc: elements 1 ... 4)\n", app.cfg.chNeeded);
+    apply_options(&app, &app.cfg);
+    if (!valid_input_config(&app.cfg)) {
+        radar_config_free(&app.cfg);
         return 1;
     }
-    apply_options(&app, &app.cfg);
+    if (app.opt.port == -1) app.opt.port = app.cfg.udpFormat == UDP_FORMAT_VBDR ? VBDR_PORT : 50000;
     if (app.opt.quiet < 0) app.opt.quiet = !app.cfg.consolePlots;
     fprintf(stderr, "Configuration: %d element(s) (%d processed), %d beam(s), DDC %d samples, short %d / long %d range cells, "
             "CPI %d pulses, %s %d x %d row(s), update every %d pulse(s), plots need %d update(s)\n", app.cfg.nCh,

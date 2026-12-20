@@ -169,6 +169,7 @@ int board_info_load(const char *mPath, const char *const *sets, int nSets, Board
     if (nAv == 0) { av[0] = bi->activeMode; nAv = 1; }
     bi->fcMin_MHz = (int)lround(num_or(cfg, "fcMin_Hz", 150e6) / 1e6);
     bi->fcMax_MHz = (int)lround(num_or(cfg, "fcMax_Hz", 200e6) / 1e6);
+    bi->tvr = text_is(cfg, "udp.format", "vbdr");
     bi->nOperationModes = (int)num_or(cfg, "board.nOperationModes", 1);
     bi->operationMode = (int)num_or(cfg, "board.operationMode", 1);
     bi->sendRpm = num_or(cfg, "board.sendRpm", 0) != 0;
@@ -193,6 +194,7 @@ int board_info_load(const char *mPath, const char *const *sets, int nSets, Board
 
 const ModeInfo *board_mode_info(const BoardInfo *bi, int mode)
 {
+    if (bi && bi->tvr && mode != 0 && mode != 1) return NULL;
     for (int i = 0; bi && i < bi->nModes; i++)
         if (bi->modes[i].mode == mode) return &bi->modes[i];
     return NULL;
@@ -202,6 +204,11 @@ int board_settings_valid(const BoardInfo *bi, int mode, const ModeSettings *s, c
 {
     const ModeInfo *m = board_mode_info(bi, mode);
     if (!m) { snprintf(err, errLen, "radar mode %d is not available", mode); return 0; }
+    if (bi->tvr && (s->code > 4 || s->stagger > 4 || s->f2_MHz < 150 || s->f2_MHz > 200 ||
+                    (m->enable[0] && s->f1_MHz != s->f2_MHz))) {
+        snprintf(err, errLen, "TVR requires one common RF frequency in 150 ... 200 MHz and code / PRT indices 0 ... 3");
+        return 0;
+    }
     int ok = m->nCodes == 0 ? s->code == 0 : 0;
     for (int k = 0; k < m->nCodes; k++) ok |= s->code == m->codes[k];
     if (!ok) { snprintf(err, errLen, "mode %d: phase code %d is not available", mode, s->code); return 0; }
@@ -243,6 +250,7 @@ int board_config_statements(const BoardInfo *bi, int mode, const ModeSettings *s
     const int f[2] = { s->f1_MHz, s->f2_MHz }, f0[2] = { m->defaults.f1_MHz, m->defaults.f2_MHz };
     for (int i = 0; i < N_PULSES; i++)
         if (m->enable[i] && f[i] > 0 && f[i] != f0[i]) snprintf(st[n++], 160, "cfg.wave.%s.fc_Hz = %de6;", g_pulseName[i], f[i]);
+    if (bi->tvr) snprintf(st[n++], 160, "cfg.udp.format = 'vbdr';");
     return n;
 }
 

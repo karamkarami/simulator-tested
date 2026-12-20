@@ -10,12 +10,14 @@
 #ifndef DDC_FILES_H
 #define DDC_FILES_H
 
+#include "../src/vbdr.h"
+
 #include <stddef.h>
 #include <stdint.h>
 
 typedef struct {
     uint32_t pulseNumber, scanNumber;
-    float    az_deg;
+    double   az_deg;            /* retain precision up to TVR azimuth quantisation */
     uint16_t staggerIndex;
     double   time_s;            /* PRI start time                               */
     double   pri_s;             /* PRI (time to the next PRI)                   */
@@ -24,6 +26,10 @@ typedef struct {
     uint32_t shortIdx[2], longIdx[2];
     int      nSamples, nCh;
     int16_t *iq;                /* I, Q pairs, sample after sample, channel after channel */
+    int      codeIndex, rfIndex, prtIndex; /* zero-based TVR settings            */
+    int      prfNumber;          /* independent PRF number in board recordings */
+    int      nSpectrum;          /* real IF values, 0 if absent from the file    */
+    int16_t  spectrum[VBDR_DUAL_IF];
     size_t   capacity;          /* int16 values allocated in iq                 */
 } DdcPri;
 
@@ -43,11 +49,10 @@ int  ddc_datagram_count(const DdcPri *p, int payloadBytes, size_t *totalBytes);
  * ddc_datagram_count) and their lengths into len[]. Returns their number. */
 int  ddc_make_datagrams(const DdcPri *p, int payloadBytes, unsigned char *out, uint32_t *len);
 
-/* The stream of the VBDR board (udp_make_vbdr.m): the number of packets and their total bytes for
- * nSamples DDC samples with payloadBytes per packet; ddc_make_vbdr writes them back to back
- * (the first 4 channels, missing ones zero; loss: the "Loss=" of the label) and returns their
- * number (0: out of memory). */
-int  ddc_vbdr_count(int nSamples, int payloadBytes, size_t *totalBytes);
-int  ddc_make_vbdr(const DdcPri *p, int payloadBytes, uint32_t loss, unsigned char *out, uint32_t *len);
+/* TVR VBDR: one baseband datagram (first I/Q channel), then one real IF
+ * datagram. Both include the 80-byte header. Recordings without IF samples
+ * use zeros. Returns two packets, or 0 for an incompatible DDC record. */
+int  ddc_vbdr_count(int nSamples, size_t *totalBytes);
+int  ddc_make_vbdr(const DdcPri *p, unsigned char *out, uint32_t *len);
 
 #endif

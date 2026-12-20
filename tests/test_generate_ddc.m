@@ -25,6 +25,7 @@ cfg.io.outFolder    = out;
 for rate = [2e6 4e6]
     c = cfg;
     c.ddc.outputRate_Hz = rate;
+    if rate == 4e6, c.rx.manualDdc = false; end  % TVR record size is for the 2 MHz DDC
     c.rx.addThermalNoise = false;
     c.adc.addAdcNoise = false;
     c.io.saveDdc = true;

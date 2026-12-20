@@ -1,11 +1,8 @@
 function cfg = lfm_mode_config()
-%LFM_MODE_CONFIG  radar_config() in radar mode 1 'lfm_mode': both sub-pulses LFM, fixed PRF.
-%   cfg = LFM_MODE_CONFIG() is the configuration the tests were written and
-%   checked with (the LFM waveforms of the radar before the radar modes; the
-%   default mode 0 'medium_mode' has phase codes). Tests that compare MATLAB
-%   with the C tools reading radar_config.m keep radar_config() instead.
+%LFM_MODE_CONFIG  Preserve the 25/150 us dual LFM reference for regression tests.
+%   Mode 3 retains the original profile. TVR mode 1 transmits only F2.
 cfg = radar_config();
-cfg.modes.active = 1;
-if ~any(cfg.modes.available == 1), cfg.modes.available = unique([cfg.modes.available(:).', 1]); end
+cfg.modes.active = 3;
+cfg.modes.available = unique([cfg.modes.available(:).', cfg.modes.active]);
 cfg = apply_radar_mode(cfg);
 end

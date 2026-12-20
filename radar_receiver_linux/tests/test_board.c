@@ -131,6 +131,9 @@ int main(int argc, char **argv)
     CHECK(!board_parse_command("CNTL X 0x00 0x00", &w, &a, &v));
     CHECK(!board_parse_command("CNTL W 0x00", &w, &a, &v));
     CHECK(!board_parse_command("CNTL W 0x00 0x01 junk", &w, &a, &v));
+    CHECK(!board_parse_command("CNTL W 0x00 0x100", &w, &a, &v));
+    CHECK(!board_parse_command("CNTL R 0x00 0x01", &w, &a, &v));
+    CHECK(!board_parse_reply("CNTL R 0x02 0x00 Returned Value = 0x0000001C junk", 0, 0x02, 0, &r));
     CHECK(board_item_address(BOARD_STAGGER) == 0x05 && board_item_address(BOARD_OPMODE) == 0x28 &&
           board_item_address(BOARD_GAIN_J3) == 0x30 && board_item_address(BOARD_RPM) == 0x32);
     CHECK(!strcmp(board_item_name(BOARD_STAGGER), "Stagger Pattern") && !strcmp(board_item_name(BOARD_STC_MAIN), "STC Main"));
@@ -337,6 +340,73 @@ int main(int argc, char **argv)
     board_control_stop(bc);
     board_sim_close(g_sim);
     radar_config_free(&cfg0);
+
+    /* 5) TVR answers the actual sender, only the five specified addresses are used. */
+    g_simOn = 1;
+    regs[0x02] = 20;
+    g_sim = board_sim_open(boardPort, NULL, 0, regs, 0, err, sizeof err);
+    CHECK(g_sim != NULL);
+    if (!g_sim) return 1;
+    BoardLink *invalidLink = board_link_open("127.0.0.1", boardPort, replyPort, err, sizeof err);
+    CHECK(invalidLink != NULL);
+    if (!invalidLink) return 1;
+    CHECK(board_link_exchange(invalidLink, 1, 0x03, 1, 0.01, 0, &r) == 0);
+    CHECK(board_link_exchange(invalidLink, 1, 0x02, 51, 0.01, 0, &r) == 0);
+    CHECK(board_sim_poll(g_sim, 5, NULL) == 2);
+    CHECK(board_sim_register(g_sim, 0x03) == 0 && board_sim_register(g_sim, 0x02) == 20);
+    board_link_close(invalidLink);
+    bi.tvr = 1;    /* same override as --format vbdr */
+    bi.sendRpm = 1;
+    CHECK(!board_mode_info(&bi, 2));
+    s = m0->defaults;
+    s.f1_MHz++;
+    CHECK(!board_settings_valid(&bi, 0, &s, err, sizeof err));
+    bc = board_control_start(&bi, 0, &m0->defaults, err, sizeof err);
+    CHECK(bc != NULL);
+    if (!bc) return 1;
+    g_commands = 0;
+    memset(g_reads, 0, sizeof g_reads);
+    board_control_request(bc, BOARD_REQ_CHECK, 0, 0, NULL);
+    wait_idle(bc, &st);
+    CHECK(st.level == 0 && g_commands == 5 && g_reads[0] && g_reads[1] && g_reads[2] && g_reads[5] && g_reads[40]);
+    CHECK(board_control_request(bc, BOARD_REQ_SET, BOARD_F2, 175, NULL) == -2);
+    CHECK(board_control_request(bc, BOARD_REQ_SET, BOARD_GAIN_MAIN, 2, NULL) == -2);
+    CHECK(board_control_request(bc, BOARD_REQ_SET_AUX, BOARD_STC_J1, 2, NULL) == -2);
+    CHECK(board_control_request(bc, BOARD_REQ_SET, BOARD_EXT_TRIG, 1, NULL) == -2);
+    CHECK(board_control_request(bc, BOARD_REQ_SET, BOARD_RF, 201, NULL) == -2);
+    board_control_request(bc, BOARD_REQ_SET, BOARD_MODE, 2, NULL);
+    wait_idle(bc, &st);
+    CHECK(st.mode == 0 && st.level == 2 && g_commands == 5);
+    board_control_request(bc, BOARD_REQ_SET, BOARD_OPMODE, 0, NULL);
+    wait_idle(bc, &st);
+    CHECK(st.opMode == 0 && board_sim_register(g_sim, 0x28) == 0);
+    board_control_request(bc, BOARD_REQ_SET, BOARD_OPMODE, 2, NULL);
+    wait_idle(bc, &st);
+    CHECK(st.level == 2 && st.opMode == 0 && board_sim_register(g_sim, 0x28) == 0);
+    board_control_request(bc, BOARD_REQ_SET, BOARD_CODE, 4, NULL);  /* pair 4 -> index 3 */
+    wait_idle(bc, &st);
+    CHECK(st.level == 0 && board_sim_register(g_sim, 0x01) == 3);
+    CHECK(board_control_take_config(bc, &next, &mode, NULL) && next.udpFormat == UDP_FORMAT_VBDR &&
+          next.codeIndex[0] == 4 && next.codeIndex[1] == 4 && next.nDdc == 1939);
+    radar_config_free(&next);
+    board_control_request(bc, BOARD_REQ_SET, BOARD_RF, 178, NULL);
+    wait_idle(bc, &st);
+    CHECK(st.level == 0 && board_sim_register(g_sim, 0x02) == 0x1C);
+    CHECK(board_control_take_config(bc, &next, &mode, NULL) && next.pulse[0].fc_Hz == 178e6 && next.pulse[1].fc_Hz == 178e6);
+    radar_config_free(&next);
+    g_commands = 0;
+    memset(g_writes, 0, sizeof g_writes);
+    board_control_request(bc, BOARD_REQ_SET, BOARD_MODE, 1, NULL);
+    wait_idle(bc, &st);
+    CHECK(st.mode == 1 && g_commands == 8 && g_writes[0] && g_writes[1] && g_writes[2] && g_writes[5]);
+    CHECK(board_sim_register(g_sim, 0x01) == 0 && board_sim_register(g_sim, 0x02) == 20);
+    CHECK(board_control_take_config(bc, &next, &mode, NULL) && mode == 1 && next.nDdc == 2221 && !next.pulse[0].enable);
+    radar_config_free(&next);
+    board_control_request(bc, BOARD_REQ_SET, BOARD_RF, 200, NULL);
+    wait_idle(bc, &st);
+    CHECK(st.cur.f1_MHz == 0 && st.cur.f2_MHz == 200 && board_sim_register(g_sim, 0x02) == 50);
+    board_control_stop(bc);
+    board_sim_close(g_sim);
     if (g_failures) {
         printf("FAIL (%d checks failed)\n", g_failures);
         return 1;

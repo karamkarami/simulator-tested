@@ -1,10 +1,8 @@
 function cfg = radar_config_mode_0(cfg)
 %RADAR_CONFIG_MODE_0  Settings of radar mode 0 (see "Radar modes" in radar_config.m).
 %
-%   Mode 0 'medium_mode': both sub-pulses are phase codes (P4 of
-%   cfg.files.phaseCode: 25 chips for the short, 150 chips for the long pulse,
-%   1 us chips) compressed with their mismatch filters (lower range sidelobes
-%   than the matched filter for a small SNR loss), fixed PRF of 1 kHz.
+%   Mode 0 'medium_mode': TVR dual pulse. P4 codes (13 and 58 chips,
+%   1 us per chip) with mismatch filters. PRI 1185 us, PRF about 844 Hz.
 %
 %   cfg = RADAR_CONFIG_MODE_0(cfg) sets everything of this mode in cfg: the
 %   waveforms, transmit times and receive windows of both sub-pulses (each
@@ -27,20 +25,11 @@ root = fileparts(fileparts(mfilename('fullpath')));   % folder of radar_config.m
 
 cfg.modes.name = 'medium_mode';         % name of the mode (run summary, receiver configuration)
 
-%% Waveforms and timing: every PRI holds a short and a long sub-pulse (short first)
-% Times in the PRI [s] from its start (the first ADC/DDC sample): transmission at tTx_s, receive
-% window [rxStart_s rxEnd_s) ([] = from the end of the pulse; short pulse: to the transmission of
-% the long pulse, long pulse: to the end of the echoes from cfg.rx.maxRange_m). The DDC output
-% runs from the PRI start to the end of the last receive window; the receiver takes only the
-% receive windows out of it (the samples while transmitting and between the windows are not used).
-% Range cells of a sub-pulse: the echoes that lie whole inside its window, i.e. the delays
-% rxStart_s - tTx_s ... rxEnd_s - tTx_s - width_s.
-% PRI timeline: short pulse at its tTx -> receive (near range) -> long pulse
-% at its tTx -> receive (far range) until the end of its receive window. While a
-% pulse is transmitted the receiver sees the transmitter leakage. Both
-% sub-pulses are on the same 30 MHz IF and are separated in time. The long
-% pulse is blind up to c*150us/2 = 22.5 km; with tTx = 200 us the short
-% pulse covers 4.2 ... 23.7 km and hands over to the long pulse.
+%% TVR dual pulse, times from the PRI trigger in us
+% F1 TX [0,13), RX [18,76). F2 TX [180,238), RX [243,905).
+% Spectrum [1000,1050), noise [1050,1075). 6% duty cycle.
+% At 2 MHz, zero delay is at samples 127 and 487 (one-based). The
+% reference is evaluated at sample centres, 0.25 us into each cell.
 % Pulse compression: LFM with the Taylor-windowed matched filter; a phase
 % code (chips from cfg.files.phaseCode, default P4) with its matched filter
 % or with the mismatch filter of the same file (lower range sidelobes for a
@@ -48,7 +37,7 @@ cfg.modes.name = 'medium_mode';         % name of the mode (run summary, receive
 % the code): it sees zeros outside the receive interval, so the range cells,
 % the receive window and the DDC output are the same as with the matched filter.
 % Each sub-pulse can be switched off (enable = false: not transmitted, not processed; with the
-% long pulse off the short-pulse receive window lasts to cfg.rx.maxRange_m) and can have its own
+% long pulse off, set short.rxEnd_s = [] to extend reception to maxRange_m). Each has its own
 % carrier (fc_Hz, [] = cfg.fc). The IF stays at cfg.adc.fIF_Hz (30 MHz at the DDC input for both):
 % the receiver LO is tuned to fc_Hz - cfg.adc.fIF_Hz of each sub-pulse (LO of the short pulse, from
 % the transmission of the long pulse on that of the long pulse), the DDC NCO stays at 30 MHz, and
@@ -66,7 +55,7 @@ cfg.modes.name = 'medium_mode';         % name of the mode (run summary, receive
 cfg.wave.short.enable       = true;     % short sub-pulse on/off (false: only the long pulse)
 cfg.wave.short.fc_Hz        = [];       % its carrier [Hz] ([] = cfg.fc)
 cfg.wave.short.type         = 'phasecode'; % 'lfm' or 'phasecode' (code from cfg.files.phaseCode)
-cfg.wave.short.width_s      = 25e-6;    % pulse width [s]
+cfg.wave.short.width_s      = 13e-6;
 cfg.wave.short.bandwidth_Hz = 1e6;      % LFM sweep bandwidth [Hz]
 cfg.wave.short.chip_s       = 1e-6;     % phase-code chip length [s] (width_s/chip_s chips)
 cfg.wave.short.compression  = 'mismatch'; % phase code: 'matched' or 'mismatch' filter (LFM: 'matched')
@@ -75,34 +64,28 @@ cfg.wave.short.codeIndex    = 1;        % phase code: code / mismatch pair of cf
 cfg.wave.short.mismatchLength = [];     % coefficients (one per chip) of the mismatch filter in the default
                                         % phase-code file ([] = chips + 10, at most 2x the chips)
 cfg.wave.short.tTx_s        = 0;        % transmit time in the PRI [s]
-cfg.wave.short.rxStart_s    = [];       % start of its receive window in the PRI [s] ([] = end of the pulse)
-cfg.wave.short.rxEnd_s      = [];       % end of its receive window [s] ([] = transmission of the long pulse)
+cfg.wave.short.rxStart_s    = 18e-6;
+cfg.wave.short.rxEnd_s      = 76e-6;
 
 cfg.wave.long.enable        = true;     % long sub-pulse on/off (false: only the short pulse)
 cfg.wave.long.fc_Hz         = [];
 cfg.wave.long.type          = 'phasecode';
-cfg.wave.long.width_s       = 150e-6;
+cfg.wave.long.width_s       = 58e-6;
 cfg.wave.long.bandwidth_Hz  = 1e6;
 cfg.wave.long.chip_s        = 1e-6;
 cfg.wave.long.compression   = 'mismatch';
 cfg.wave.long.availableCodes = [1 2 3 4];
 cfg.wave.long.codeIndex     = 1;
 cfg.wave.long.mismatchLength = [];
-cfg.wave.long.tTx_s         = 200e-6;   % transmit time in the PRI [s]
-cfg.wave.long.rxStart_s     = [];       % start of its receive window [s] ([] = end of the pulse)
-cfg.wave.long.rxEnd_s       = [];       % end of its receive window = end of the DDC record [s]
-                                        % ([] = end of the echoes from cfg.rx.maxRange_m)
-cfg.rx.maxRange_m      = 80e3;   % instrumented range [m]: the end of the long-pulse receive window when its
-                                 % rxEnd_s is [] (else set it to match the window); the PPI range
-% DDC record of every PRI: automatic (from the PRI start to the end of the last receive window) or,
-% with manualDdc = true, nDdc DDC samples whose first one is at ddcT0_s in the PRI ([] = the
-% automatic time: half the input span of a DDC sample after the PRI start). ddcT0_s is rounded to
-% the ADC sample grid; it may be before the PRI start (e.g. 0). The receive windows are taken out
-% of the record as with the automatic one (a set rxEnd_s must lie inside it); the record must end
-% within the shortest PRI.
-cfg.rx.manualDdc = false;        % true: the DDC record of this mode is set by hand (nDdc, ddcT0_s)
-cfg.rx.nDdc      = [];           % manualDdc: DDC samples per PRI
-cfg.rx.ddcT0_s   = [];           % manualDdc: time of the first DDC sample in the PRI [s] ([] = automatic)
+cfg.wave.long.tTx_s         = 180e-6;
+cfg.wave.long.rxStart_s     = 243e-6;
+cfg.wave.long.rxEnd_s       = 905e-6;
+cfg.rx.maxRange_m = 100.05e3;   % nominal instrumented range for the PPI
+% TVR record at 2 MHz. For other DDC rates use automatic length (manualDdc = false) and RDDC.
+cfg.rx.manualDdc = true;
+cfg.rx.nDdc      = 1939;
+cfg.rx.ddcT0_s   = -62.75e-6;
+cfg.rx.clipToRecord = false;  % limit receive windows to the transmitted samples
 
 %% PRF: 'fixed' (pri_s), 'staggered' (PRIs of cfg.files.stagger, with their MTI weights) or
 % 'scan2scan' (one PRF per antenna scan from cfg.files.scan2scan, constant during the scan)
@@ -116,7 +99,7 @@ cfg.rx.ddcT0_s   = [];           % manualDdc: time of the first DDC sample in th
 %               the CPI length ('auto'), the FFT length, the Doppler axis and the
 %               blind speeds follow the PRF of the scan.
 cfg.prf.mode  = 'fixed';
-cfg.prf.pri_s = 1e-3;                   % PRI in fixed mode [s] (at least the end of the last receive window)
+cfg.prf.pri_s = 1185e-6;
 % Staggered PRF: cfg.files.stagger holds pairs of a PRI sequence T (priVector_s_<k>) and its MTI
 % weights w (mtiCoeffs_<k>). The MTI is time varying, so w has length(T) rows, one weight sequence
 % per stagger position: each MTI output uses the row of the stagger position of its oldest pulse.
@@ -135,18 +118,7 @@ cfg.prf.staggerSet           = 1;         % staggered PRF: pair in use (one of a
 cfg.ant.availableRpm = [6 12];          % rotation speeds this mode may use [rev/min]
 cfg.ant.rpm          = 6;               % rotation speed in use [rev/min] (one of availableRpm; [] = the first)
 
-%% VBDR stream of this mode (cfg.udp.format = 'vbdr' in radar_config.m)
-% Every PRI is one stream of nPackets UDP packets: packets 1 ... nPackets/2 carry CH1 & CH2
-% (CH1 = main channel, the one the receiver processes; CH2 = J1), packets nPackets/2+1 ...
-% nPackets carry CH3 & CH4 (J2, J3). Every packet = 28-byte label (stream number, packet number,
-% packets per stream, "Loss=<n>") + up to payloadBytes bytes of its half of the stream; a half =
-% 32 uint16 system parameters (64 bytes) + nDdc x (I, Q of its two channels, int16) = 64 + 8*nDdc
-% bytes. The last packet of each half is shorter (no padding). README "VBDR stream".
-cfg.udp.vbdr.payloadBytes = 1400;       % bytes of the half-stream per packet (after the 28-byte label)
-cfg.udp.vbdr.nPackets     = [];         % compute packets per stream from the DDC length and payload size
-                                        % against the DDC record of the mode ([] = computed)
-
-%% Board settings of this mode (VBDR board; PPI tab Controls: Radar Settings)
+%% Simulator board settings for RDDC (TVR has no STC or gain registers)
 % Options of the STC and gain registers of the four channels Main, J1, J2, J3 (addresses
 % 0x29 ... 0x2C and 0x2D ... 0x30): the PPI offers the values 1 ... stcOptions(i) (gainOptions(i))
 % and starts with stc(i) (gain(i)). The receiver only sends them (no change of its processing).
@@ -158,7 +130,7 @@ cfg.board.gain        = [1 1 1 1];      % their values at the start (1 ... gainO
 %% Input files of this mode (each mode may have its own files)
 cfg.files.stagger   = fullfile(root, 'inputs', 'stagger_prf.mat');    % staggered PRIs + MTI weights (cfg.prf.mode = 'staggered')
 cfg.files.scan2scan = fullfile(root, 'inputs', 'scan2scan_prf.mat');  % PRFs of the scans (cfg.prf.mode = 'scan2scan')
-cfg.files.phaseCode = fullfile(root, 'inputs', 'phase_code.mat');     % phase codes + mismatch filters of both sub-pulses
+cfg.files.phaseCode = fullfile(root, 'inputs', 'phase_code_tvr.mat');     % phase codes + mismatch filters of both sub-pulses
 cfg.files.mtiFir    = fullfile(root, 'inputs', 'mti_fir.mat');        % coefficients of the FIR clutter filter (cfg.mti.type = 'fir')
 % A file made by make_input_files.m (default stagger, codes, FIR) is rebuilt
 % when it is missing or was made for other settings; a file of your own (without
@@ -179,13 +151,7 @@ cfg.rx.stc.enable = true;        % true: STC on; false: STC off (no attenuation)
 % attenuation the clutter needs, and compares with and without the STC).
 % short-pulse window (and while transmitting): the clutter up to the horizon (10 km)
 cfg.rx.stc.curve  = [    0 40;  1000 40;  2000 32;  4000 25;  6000 22;  8000 16;  9000 12;  10000 5;  10500 0];
-% long-pulse window ([] = the curve above): its start also holds the eclipsed
-% long-pulse echo of every target nearer than the long-pulse blind range
-% (22.5 km), whose compressed response would give false plots up to 22.5 km
-% behind the target; the curve goes on to there. It costs the long-pulse
-% targets at 23 - 40 km up to 13 dB of SNR (1 m^2 at 23 km: 57 dB) and
-% tapers their echo: range sidelobes -26 dB with the LFM pulse (pruned), but
-% -11 ... -24 dB with phase codes (see README "170 MHz").
+% Long-pulse attenuation in dB versus range since the end of transmission.
 cfg.rx.stc.curveLong = [0 60;  3000 60;  6000 45;  9000 30;  12000 18;  15000 10;  18000 5;  22500 0];
 
 %% Pulse compression and Doppler processing (CPI buffer)
@@ -200,12 +166,12 @@ cfg.proc.rangeWindowNbar    = 4;        % Taylor: nearly constant sidelobes next
 cfg.proc.rangeWindowBeta    = 6;        % Kaiser: beta
 cfg.proc.cpiMode      = 'auto'; % pulses per CPI buffer: 'auto' from the radar parameters (the pulses
                                % arriving while a target is in the 3 dB azimuth beam:
-                               % round(beamwidth / (rotation rate * PRI)) = 114), or 'manual':
+                               % round(beamwidth / (rotation rate * PRI)) = 96), or 'manual':
                                % cfg.proc.cpiLength below
-cfg.proc.cpiLength    = 114;   % pulses per CPI buffer with cpiMode = 'manual' (ignored with 'auto'; with a
+cfg.proc.cpiLength    = 96;   % pulses per CPI buffer with cpiMode = 'manual' (ignored with 'auto'; with a
                                % staggered PRF rounded down to whole stagger periods)
 cfg.proc.nfft         = [];    % Doppler FFT length ([] = next power of 2: of the pulses in the buffer
-                               % with a fixed PRF (114 -> 128), of the samples per row when staggered (28 -> 32))
+                               % with a fixed PRF (96 -> 128), of the samples per row when staggered (28 -> 32))
 cfg.proc.dopplerWindow = 'hamming'; % window of the Doppler FFT: 'rect', 'hamming', 'hann', 'blackman',
                                % 'blackmanharris', 'taylor', 'chebyshev' or 'kaiser' (its mainlobe, e.g. +-2 bins x
                                % nfft/samples for Hamming and Hann, +-3 Blackman, +-1 rect, sets the MTI notch width)

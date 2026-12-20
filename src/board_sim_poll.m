@@ -23,11 +23,11 @@ for guard = 1:64
     if isempty(reply), continue; end
     switch b.kind
         case 'matlab'
-            write(b.obj, uint8(reply), 'uint8', b.replyHost, b.replyPort);
+            write(b.obj, uint8(reply), 'uint8', dg.SenderAddress, dg.SenderPort);
         case 'java'
             msg = typecast(uint8(reply), 'int8');
             bb = javaMethod('wrap', 'java.nio.ByteBuffer', msg);
-            b.obj.send(bb, javaObject('java.net.InetSocketAddress', b.replyHost, b.replyPort));
+            b.obj.send(bb, from);
     end
 end
 end

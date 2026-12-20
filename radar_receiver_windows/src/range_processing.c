@@ -13,14 +13,14 @@
  * Costs per operation measured on an AVX2 Xeon: 0.3 ns per complex MAC
  * (direct), 0.6 ns per FFT unit (N log2 N + N per beam, or per sub-pulse
  * with the four-step FFT). */
-int mf_fft_init(const RadarConfig *cfg, const PulseConfig *pc, PulseState *s, int method, int nThreads)
+int mf_fft_init(const PulseConfig *pc, PulseState *s, int method, int nThreads)
 {
     int N = 1;
     while (N < pc->ddcCount) N *= 2;
     int log2N = 0;
     while ((1 << log2N) < N) log2N++;
-    const int nChunks = (cfg->nBeams + MF_LANES - 1) / MF_LANES, four = cfg->nBeams == 1 && N >= 64;
-    const double direct = 0.3 * pc->nTaps * pc->nRange * cfg->nBeams / team_size(nThreads, cfg->nBeams);
+    const int nChunks = (s->nMfRows + MF_LANES - 1) / MF_LANES, four = s->nMfRows == 1 && N >= 64;
+    const double direct = 0.3 * pc->nTaps * pc->nRange * s->nMfRows / team_size(nThreads, s->nMfRows);
     const double fast = 0.6 * ((double)N * log2N + N) * (four ? 1.0 : (double)nChunks * MF_LANES / team_size(nThreads, nChunks));
     s->mfFft = method == MF_FFT || (method == MF_AUTO && fast < direct);
     if (!s->mfFft) return 0;
@@ -53,13 +53,21 @@ int mf_fft_init(const RadarConfig *cfg, const PulseConfig *pc, PulseState *s, in
     return 0;
 }
 
+/* Only the compressed main beams enter the CPI. The auxiliary rows use the
+ * same filter and range alignment but are needed for just this PRI. */
+static float *mf_row(const PulseState *s, float *cpi, float *aux, int slot, int row)
+{
+    const size_t offset = (size_t)row * s->nR;
+    return offset < (size_t)s->nCells ? cpi + (size_t)slot * s->nCells + offset : aux + (offset - s->nCells);
+}
+
 /* The same valid convolution by FFT: the circular convolution of length
  * mfN >= ddcCount equals the linear one at the valid outputs r + nTaps - 1.
  * Inverse FFT = conj(FFT(conj(.))) (1/mfN is in the taps). The beams are
  * processed in chunks of MF_LANES that are the fast index of the FFT rows. */
-static void matched_filter_fft(const RadarConfig *cfg, const PulseConfig *pc, PulseState *s, int slot, int nThreads)
+static void matched_filter_fft(const PulseConfig *pc, PulseState *s, int slot, int nThreads)
 {
-    const int N = s->mfN, n = pc->ddcCount, L = pc->nTaps, nR = s->nR, nB = cfg->nBeams;
+    const int N = s->mfN, n = pc->ddcCount, L = pc->nTaps, nR = s->nR, nB = s->nMfRows;
     const int *rev = s->mfPlan.bitrev;
     (void)nThreads;                                         /* without OpenMP */
     #pragma omp parallel for schedule(static) num_threads(team_size(nThreads, s->mfChunks)) if(s->mfChunks > 1)
@@ -87,8 +95,8 @@ static void matched_filter_fft(const RadarConfig *cfg, const PulseConfig *pc, Pu
         }
         fft_rows(&s->mfPlan, Yr, Yi, MF_LANES, MF_LANES);
         for (int j = 0; j < nb; j++) {                          /* valid outputs, conjugated  */
-            float *outR = s->cpiRe + (size_t)slot * s->nCells + (size_t)(b0 + j) * nR;
-            float *outI = s->cpiIm + (size_t)slot * s->nCells + (size_t)(b0 + j) * nR;
+            float *outR = mf_row(s, s->cpiRe, s->auxRe, slot, b0 + j);
+            float *outI = mf_row(s, s->cpiIm, s->auxIm, slot, b0 + j);
             const float *yr = Yr + (size_t)(L - 1) * MF_LANES + j, *yi = Yi + (size_t)(L - 1) * MF_LANES + j;
             for (int r = 0; r < nR; r++) {
                 outR[r] = yr[(size_t)r * MF_LANES];
@@ -162,24 +170,24 @@ static void matched_filter_four(const PulseConfig *pc, PulseState *s, int slot)
     }
 }
 
-/* Valid convolution of every beam with the matched filter, written into the
- * CPI buffer slot: y[r] = sum_j h[j] * x[r + nTaps - 1 - j]. */
-void matched_filter(const RadarConfig *cfg, const PulseConfig *pc, PulseState *s, int slot, int nThreads)
+/* Valid convolution of each beam and auxiliary channel with the same taps:
+ * y[r] = sum_j h[j] * x[r + nTaps - 1 - j]. */
+void matched_filter(const PulseConfig *pc, PulseState *s, int slot, int nThreads)
 {
     if (s->mfFour) {
         matched_filter_four(pc, s, slot);
         return;
     }
     if (s->mfFft) {
-        matched_filter_fft(cfg, pc, s, slot, nThreads);
+        matched_filter_fft(pc, s, slot, nThreads);
         return;
     }
     const int n = pc->ddcCount, L = pc->nTaps, nR = s->nR;
-    #pragma omp parallel for schedule(static) num_threads(team_size(nThreads, cfg->nBeams)) if(cfg->nBeams > 1)
-    for (int b = 0; b < cfg->nBeams; b++) {
+    #pragma omp parallel for schedule(static) num_threads(team_size(nThreads, s->nMfRows)) if(s->nMfRows > 1)
+    for (int b = 0; b < s->nMfRows; b++) {
         const float *restrict xr = s->beamRe + (size_t)b * n, *restrict xi = s->beamIm + (size_t)b * n;
-        float *restrict yr = s->cpiRe + (size_t)slot * s->nCells + (size_t)b * nR;
-        float *restrict yi = s->cpiIm + (size_t)slot * s->nCells + (size_t)b * nR;
+        float *restrict yr = mf_row(s, s->cpiRe, s->auxRe, slot, b);
+        float *restrict yi = mf_row(s, s->cpiIm, s->auxIm, slot, b);
         memset(yr, 0, sizeof(float) * nR);
         memset(yi, 0, sizeof(float) * nR);
         for (int j = 0; j < L; j++) {

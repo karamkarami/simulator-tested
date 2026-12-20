@@ -12,14 +12,10 @@
  *   44  float  time of the first DDC sample 48 uint32 x4 short/long first/last sample
  *   64  int16  I, Q, I, Q, ... channel after channel
  *
- * VBDR stream (udp_input_set_format(in, UDP_FORMAT_VBDR)): every PRI is one stream of N packets,
- * each with a 28-byte label (uint32 stream number, uint32 packet number 1 ... N, uint32 N, 16 bytes
- * ASCII "Loss=<n>") and a part of its half of the stream: packets 1 ... N/2 = half 1 (CH1 & CH2),
- * N/2+1 ... N = half 2 (CH3 & CH4). A half = 32 uint16 system parameters (1 PRF number, 2 azimuth
- * 0 ... 65535 = 0 ... 360 deg, 4 0x5555, 5 previous PRT [us], 6 current PRT [us], ...) + int16
- * CHa_I, CHa_Q, CHb_I, CHb_Q of every DDC sample. The packets of a stream are kept until all N
- * have arrived, then the halves are joined (their sizes found from the packets themselves) and the
- * samples sorted into the channel-after-channel order of PriData (4 channels).
+ * TVR VBDR: two little-endian UDP datagrams per PRF, each with an 80-byte
+ * header (see vbdr.h). Subchannel 0 contains I,Q pairs and subchannel 1
+ * contains real IF samples for spectroscopy. Only the IQ samples go to the
+ * radar processing chain. Either subchannel can arrive first.
  *
  * Record file: every datagram as [uint32 length (little-endian)][bytes]; it
  * is created (truncated) by udp_input_open.
@@ -62,6 +58,7 @@
 #include <string.h>
 
 #include "radar_rx.h"
+#include "vbdr.h"
 
 #ifdef _WIN32
 typedef SOCKET sock_t;
@@ -95,6 +92,7 @@ typedef struct {
     double   time;
     float    fs, t0;
     uint32_t idx[4];
+    uint16_t nSpectrum, prfNumber, prevPrt_us, codeIndex, rfIndex;   /* TVR only */
 } PacketHeader;
 
 struct UdpInput {
@@ -112,18 +110,12 @@ struct UdpInput {
     PacketHeader hdr;            /* header of the first packet of the current PRI   */
     uint32_t     nReceived;      /* distinct packets received                       */
     uint64_t     bytesReceived;  /* payload bytes of the distinct packets           */
-    uint64_t     priBytes;       /* expected payload bytes = 4 * nSamples * nCh     */
+    uint64_t     priBytes;       /* expected payload bytes, including IF for TVR    */
     int          olderRun;       /* consecutive datagrams of older pulse numbers    */
     int16_t     *buf;            /* assembly buffer                                 */
     size_t       bufCap;         /* allocated int16 values in buf                   */
     uint8_t      got[65536];     /* got[i] = 1 when packet i has been received      */
-    /* VBDR stream being assembled */
     int          format;         /* UDP_FORMAT_RDDC or UDP_FORMAT_VBDR              */
-    int          vHave, vActive; /* vStream holds a stream number / it is still open */
-    uint32_t     vStream, vCount, vReceived, vLoss;
-    uint8_t     *vBuf;           /* payloads of the packets in arrival order        */
-    size_t       vLen, vCap;
-    uint32_t    *vOff, *vSize;   /* [65536] offset and size of packet k (0-based)   */
     uint8_t      dgram[MAX_DATAGRAM];
 };
 
@@ -221,15 +213,40 @@ static int parse_valid(const uint8_t *d, size_t len, PacketHeader *h)
     return (uint64_t)h->first * 4 + payload <= priBytes;
 }
 
+/* Normalize TVR metadata to the same assembly layout as RDDC. The sample
+ * count identifies the mode even when the IF packet arrives before IQ. */
+static int parse_vbdr(const uint8_t *d, size_t len, PacketHeader *h)
+{
+    if (!vbdr_valid(d, len)) return 0;
+    h->pulse = vbdr_get32(d);
+    h->pktIdx = vbdr_get16(d + 10);
+    h->pktCount = 2;
+    h->nCh = 1;
+    const int n = vbdr_get16(d + 12);
+    h->nSamples = h->pktIdx == 0 ? n : (n == VBDR_DUAL_IF ? VBDR_DUAL_IQ : VBDR_SINGLE_IQ);
+    h->nSpectrum = (uint16_t)vbdr_spectrum_count((int)h->nSamples);
+    h->first = h->pktIdx == 0 ? 0 : h->nSamples;   /* store IF after the I,Q pairs */
+    h->prfNumber = vbdr_get16(d + 16);
+    h->az = (float)(vbdr_get16(d + 18) * (360.0 / 65536.0));
+    h->prevPrt_us = vbdr_get16(d + 24);
+    h->codeIndex = vbdr_get16(d + 32);
+    h->rfIndex = vbdr_get16(d + 34);
+    h->stagger = 1;                                 /* completed by vbdr_complete_pri() */
+    return 1;
+}
+
 static int same_layout(const PacketHeader *a, const PacketHeader *b)
 {
+    if (a->nSpectrum && (a->prfNumber != b->prfNumber || a->az != b->az ||
+        a->prevPrt_us != b->prevPrt_us || a->codeIndex != b->codeIndex || a->rfIndex != b->rfIndex))
+        return 0;                                     /* conflicting TVR system parameters */
     return a->pktCount == b->pktCount && a->nSamples == b->nSamples && a->nCh == b->nCh;
 }
 
 /* Starts the reception of a new PRI. Returns 0 if its buffer cannot be allocated. */
 static int start_pri(UdpInput *in, const PacketHeader *h)
 {
-    size_t need = (size_t)h->nSamples * h->nCh * 2;   /* int16 values */
+    size_t need = (size_t)h->nSamples * h->nCh * 2 + h->nSpectrum;   /* int16 values */
 
     in->hdr = *h;
     in->havePulse = 1;
@@ -246,7 +263,7 @@ static int start_pri(UdpInput *in, const PacketHeader *h)
     memset(in->got, 0, h->pktCount);
     in->nReceived = 0;
     in->bytesReceived = 0;
-    in->priBytes = (uint64_t)h->nSamples * h->nCh * 4;
+    in->priBytes = need * sizeof *in->buf;
     in->active = 1;
     return 1;
 }
@@ -298,7 +315,14 @@ static void deliver(UdpInput *in, PriData *pri)
     pri->longIdx[1]   = h->idx[3];
     pri->nSamples     = (int)h->nSamples;
     pri->nCh          = (int)h->nCh;
-    pri->format       = UDP_FORMAT_RDDC;
+    pri->format       = in->format;
+    pri->prfNumber    = h->prfNumber;
+    pri->prevPrt_s    = h->prevPrt_us * 1e-6;
+    pri->curPrt_s     = 0;
+    pri->codeIndex    = h->codeIndex;
+    pri->rfIndex      = h->rfIndex;
+    pri->nSpectrum    = h->nSpectrum;
+    pri->spectrum     = h->nSpectrum ? in->buf + 2 * h->nSamples : NULL;
     pri->iq           = in->buf;
     pri->capacity     = in->bufCap;
 
@@ -311,12 +335,19 @@ static void deliver(UdpInput *in, PriData *pri)
  * is complete and has been delivered in 'pri'. */
 static int add_packet(UdpInput *in, const PacketHeader *h, size_t len, PriData *pri)
 {
-    size_t payload = len - HEADER_BYTES;
+    const int tvr = in->format == UDP_FORMAT_VBDR;
+    size_t payload = len - (tvr ? VBDR_HEADER_BYTES : HEADER_BYTES);
 
     if (in->got[h->pktIdx])
         return 0;                                  /* duplicate packet */
     in->got[h->pktIdx] = 1;
-    memcpy(in->buf + 2 * (size_t)h->first, in->dgram + HEADER_BYTES, payload);
+    int16_t *out = in->buf + 2 * (size_t)h->first;
+    if (tvr) {
+        const uint8_t *p = in->dgram + VBDR_HEADER_BYTES;
+        for (size_t k = 0; k < payload / 2; k++) out[k] = (int16_t)vbdr_get16(p + 2 * k);
+    } else {
+        memcpy(out, in->dgram + HEADER_BYTES, payload);
+    }
     in->nReceived++;
     in->bytesReceived += payload;
     if (in->nReceived < in->hdr.pktCount)
@@ -332,140 +363,8 @@ static int add_packet(UdpInput *in, const PacketHeader *h, size_t len, PriData *
 }
 
 /* ------------------------------------------------------------------------ */
-/* VBDR stream                                                               */
+/* Recording and dispatch                                                    */
 /* ------------------------------------------------------------------------ */
-
-#define VBDR_LABEL 28
-
-/* Joins the packets of the complete stream and delivers it in 'pri'. Returns 1, or 0 when the
- * halves do not fit (counted as incomplete). */
-static int vbdr_deliver(UdpInput *in, PriData *pri)
-{
-    const uint32_t nHalf = in->vCount / 2;
-    uint64_t halfBytes[2] = { 0, 0 };
-    for (uint32_t k = 0; k < in->vCount; k++) halfBytes[k >= nHalf] += in->vSize[k];
-    if (halfBytes[0] != halfBytes[1] || halfBytes[0] < 64 || (halfBytes[0] - 64) % 8 != 0 ||
-        halfBytes[0] > MAX_PRI_BYTES / 2) {
-        in->stats.prisIncomplete++;
-        return 0;
-    }
-    const size_t nS = (size_t)((halfBytes[0] - 64) / 8);
-    const size_t need = nS * 4 * 2;                          /* int16 values of 4 channels */
-    if (need > in->bufCap) {
-        int16_t *p = (int16_t *)realloc(in->buf, (need ? need : 1) * sizeof *p);
-        if (!p) {
-            in->stats.prisIncomplete++;
-            return 0;
-        }
-        in->buf = p;
-        in->bufCap = need;
-    }
-    uint8_t par[64];
-    for (int h = 0; h < 2; h++) {
-        /* walk through the bytes of half h: 64 parameter bytes, then 8 bytes per sample */
-        uint64_t pos = 0;                                    /* byte of the half */
-        int16_t *ch0 = in->buf + 2 * (size_t)(2 * h) * nS, *ch1 = in->buf + 2 * (size_t)(2 * h + 1) * nS;
-        uint8_t smp[8];
-        int nb = 0;
-        size_t n = 0;
-        for (uint32_t k = h * nHalf; k < (uint32_t)(h + 1) * nHalf; k++) {
-            const uint8_t *b = in->vBuf + in->vOff[k];
-            uint32_t len = in->vSize[k], i = 0;
-            if (pos < 64) {                                  /* system parameters */
-                const uint32_t m = (uint32_t)(64 - pos) < len ? (uint32_t)(64 - pos) : len;
-                if (h == 0) memcpy(par + pos, b, m);
-                pos += m;
-                i = m;
-            }
-            for (; i < len; i++) {                           /* samples (also across packet edges) */
-                smp[nb++] = b[i];
-                if (nb == 8) {
-                    memcpy(&ch0[2 * n], smp, 4);             /* CHa I, Q */
-                    memcpy(&ch1[2 * n], smp + 4, 4);         /* CHb I, Q */
-                    n++;
-                    nb = 0;
-                }
-            }
-        }
-    }
-    int16_t *oldIq = pri->iq;
-    size_t oldCap = pri->capacity;
-    pri->scanNumber   = 0;                                   /* vbdr_complete_pri() */
-    pri->time_s       = 0;
-    pri->ddcFs_Hz     = 0;
-    pri->ddcT0_s      = 0;
-    pri->shortIdx[0]  = pri->shortIdx[1] = pri->longIdx[0] = pri->longIdx[1] = 0;
-    pri->pulseNumber  = in->vStream;
-    pri->az_deg       = (float)(get_u16(par + 2) * (360.0 / 65536.0));
-    pri->staggerIndex = 1;
-    pri->nSamples     = (int)nS;
-    pri->nCh          = 4;
-    pri->format       = UDP_FORMAT_VBDR;
-    pri->prfNumber    = get_u16(par + 0);
-    pri->prevPrt_s    = get_u16(par + 8) * 1e-6;
-    pri->curPrt_s     = get_u16(par + 10) * 1e-6;
-    pri->loss         = in->vLoss;
-    pri->iq           = in->buf;
-    pri->capacity     = in->bufCap;
-    in->buf = oldIq;
-    in->bufCap = oldIq ? oldCap : 0;
-    in->stats.prisComplete++;
-    return 1;
-}
-
-/* Handles a datagram of the VBDR stream. Returns 1 when a PRI was delivered. */
-static int vbdr_datagram(UdpInput *in, size_t len, PriData *pri)
-{
-    if (len <= VBDR_LABEL) { in->stats.foreign++; return 0; }
-    const uint32_t stream = get_u32(in->dgram), pk = get_u32(in->dgram + 4), count = get_u32(in->dgram + 8);
-    if (count < 2 || count % 2 || count > 65534 || pk < 1 || pk > count) { in->stats.foreign++; return 0; }
-    if (!in->vOff) {
-        in->vOff = (uint32_t *)malloc(sizeof(uint32_t) * 65536);
-        in->vSize = (uint32_t *)malloc(sizeof(uint32_t) * 65536);
-        if (!in->vOff || !in->vSize) return 0;
-    }
-    const int32_t age = in->vHave ? (int32_t)(stream - in->vStream) : 1;
-    if (age < 0 && ++in->olderRun <= RESYNC_AFTER) { in->stats.foreign++; return 0; }   /* late packet */
-    if (age == 0) {
-        in->olderRun = 0;
-        if (!in->vActive) return 0;                          /* late duplicate of a delivered stream */
-        if (count != in->vCount) { in->stats.foreign++; return 0; }
-    } else {                                                 /* a new stream (or the sender restarted) */
-        in->olderRun = 0;
-        if (in->vActive) in->stats.prisIncomplete++;
-        in->vHave = 1;
-        in->vActive = 1;
-        in->vStream = stream;
-        in->vCount = count;
-        in->vReceived = 0;
-        in->vLen = 0;
-        memset(in->got, 0, count);
-        char txt[17];
-        memcpy(txt, in->dgram + 12, 16);
-        txt[16] = 0;
-        unsigned loss = 0;
-        in->vLoss = sscanf(txt, "Loss=%u", &loss) == 1 ? loss : 0;
-        in->stats.boardLoss = in->vLoss;
-    }
-    if (in->got[pk - 1]) return 0;                           /* duplicate packet */
-    const size_t payload = len - VBDR_LABEL;
-    if (in->vLen + payload > in->vCap) {
-        size_t cap = in->vCap ? 2 * in->vCap : (size_t)1 << 20;
-        while (cap < in->vLen + payload) cap *= 2;
-        uint8_t *p = (uint8_t *)realloc(in->vBuf, cap);
-        if (!p) return 0;
-        in->vBuf = p;
-        in->vCap = cap;
-    }
-    memcpy(in->vBuf + in->vLen, in->dgram + VBDR_LABEL, payload);
-    in->got[pk - 1] = 1;
-    in->vOff[pk - 1] = (uint32_t)in->vLen;
-    in->vSize[pk - 1] = (uint32_t)payload;
-    in->vLen += payload;
-    if (++in->vReceived < in->vCount) return 0;
-    in->vActive = 0;
-    return vbdr_deliver(in, pri);
-}
 
 static void record_datagram(UdpInput *in, size_t len)
 {
@@ -483,13 +382,13 @@ static void record_datagram(UdpInput *in, size_t len)
 /* Handles the datagram in in->dgram. Returns 1 when a PRI was delivered. */
 static int handle_datagram(UdpInput *in, size_t len, PriData *pri)
 {
-    PacketHeader h;
+    PacketHeader h = {0};
 
     in->stats.datagrams++;
     record_datagram(in, len);
-    if (in->format == UDP_FORMAT_VBDR)
-        return vbdr_datagram(in, len, pri);
-    if (!parse_valid(in->dgram, len, &h)) {
+    const int valid = in->format == UDP_FORMAT_VBDR ? parse_vbdr(in->dgram, len, &h)
+                                                     : parse_valid(in->dgram, len, &h);
+    if (!valid) {
         in->stats.foreign++;
         return 0;
     }
@@ -695,10 +594,9 @@ static int next_from_replay(UdpInput *in, PriData *pri)
     for (;;) {
         long n = read_replay(in);
         if (n < 0) {
-            if (in->active || in->vActive) {   /* the last PRI never completed */
+            if (in->active) {   /* the last PRI never completed */
                 in->stats.prisIncomplete++;
                 in->active = 0;
-                in->vActive = 0;
             }
             return -1;
         }
@@ -791,9 +689,6 @@ void udp_input_close(UdpInput *in)
     if (in->replay)
         fclose(in->replay);
     free(in->buf);
-    free(in->vBuf);
-    free(in->vOff);
-    free(in->vSize);
     free(in);
 }
 
@@ -829,6 +724,21 @@ static int stagger_of(const double *seq, int n, double prt, int expected)
     return best ? best : expected;
 }
 
+int vbdr_matches_config(const RadarConfig *cfg, const PriData *pri)
+{
+    /* During a board change the queue can still contain the previous mode.
+     * TVR has no per-frame receive windows, so using the new ones would
+     * silently mislabel these samples in the DDC log and on the display. */
+    if (pri->nSamples != cfg->nDdc) return 0;
+    for (int i = 0; i < N_PULSES; ++i) {
+        const PulseConfig *p = &cfg->pulse[i];
+        if (!p->enable) continue;
+        if (p->fc_Hz > 0 && fabs(p->fc_Hz - (150.0 + pri->rfIndex) * 1e6) > 0.5) return 0;
+        if (cfg->codeIndex[i] > 0 && cfg->codeIndex[i] != pri->codeIndex + 1) return 0;
+    }
+    return 1;
+}
+
 void vbdr_complete_pri(VbdrTiming *st, const RadarConfig *cfg, PriData *pri)
 {
     /* layout of the DDC record (the configuration of the mode) */
@@ -840,25 +750,37 @@ void vbdr_complete_pri(VbdrTiming *st, const RadarConfig *cfg, PriData *pri)
     pri->longIdx[0]  = pl->enable && pl->rxCount > 0 ? (uint32_t)pl->rxFirst + 1 : 0;
     pri->longIdx[1]  = pl->enable && pl->rxCount > 0 ? (uint32_t)(pl->rxFirst + pl->rxCount) : 0;
 
-    /* streams between the last PRI and this one */
     const int32_t gap = st->have ? (int32_t)(pri->pulseNumber - st->lastStream) : 1;
     const int nSeq = cfg->nPriSequence;
-    const double meanPrt = cfg->meanPri_s > 0 ? cfg->meanPri_s : pri->curPrt_s;
+    const double meanPrt = cfg->meanPri_s > 0 ? cfg->meanPri_s : pri->prevPrt_s;
+    const int wrap = st->have && pri->az_deg < st->lastAz_deg - 180.0f;
 
-    /* stagger index from the current PRT */
+    /* TVR carries only the previous PRT. Advance that position in the
+     * configured sequence. Test / reserved words never contain a current PRT. */
     int stagger = 1;
+    pri->curPrt_s = meanPrt;
     if (cfg->scan2scan && cfg->nPrf > 0) {
-        stagger = st->have ? st->lastStagger : 1;
+        stagger = st->have && st->lastStagger <= cfg->nPrf ? st->lastStagger : 1;
         double bestErr = 1.0e-6;
         for (int j = 0; j < cfg->nPrf; j++) {
-            const double e = fabs(cfg->prf[j].pri_s - pri->curPrt_s);
+            const double e = fabs(cfg->prf[j].pri_s - pri->prevPrt_s);
             if (e <= bestErr) { bestErr = e; stagger = j + 1; }
         }
+        if (wrap) stagger = stagger % cfg->nPrf + 1;
+        pri->curPrt_s = cfg->prf[stagger - 1].pri_s;
     } else if (cfg->staggered && nSeq > 1) {
-        const int expected = st->have && gap > 0 ? (int)((st->lastStagger - 1 + (int64_t)gap) % nSeq) + 1 : 1;
-        stagger = stagger_of(cfg->priSequence_s, nSeq, pri->curPrt_s, expected);
+        if (st->have && gap > 0) {
+            const int expectedPrev = (int)((st->lastStagger - 1 + (int64_t)gap - 1) % nSeq) + 1;
+            stagger = stagger_of(cfg->priSequence_s, nSeq, pri->prevPrt_s, expectedPrev) % nSeq + 1;
+        } else if (pri->pulseNumber > 1) {
+            /* The simulator numbers frames from 1. On frame 1 the previous
+             * PRT is unavailable and may repeat the first one. */
+            const int expectedPrev = (int)((pri->pulseNumber - 2) % (uint32_t)nSeq) + 1;
+            stagger = stagger_of(cfg->priSequence_s, nSeq, pri->prevPrt_s, expectedPrev) % nSeq + 1;
+        }
+        pri->curPrt_s = cfg->priSequence_s[stagger - 1];
     }
-    pri->staggerIndex = (uint16_t)(stagger > 0 ? stagger : 1);
+    pri->staggerIndex = (uint16_t)stagger;
 
     /* PRI start time: the sum of the PRTs (the first PRI at 0) */
     double t = 0;
@@ -885,7 +807,7 @@ void vbdr_complete_pri(VbdrTiming *st, const RadarConfig *cfg, PriData *pri)
 
     /* scan number from the azimuth wrap */
     if (!st->have) st->scan = 1;
-    else if (pri->az_deg < st->lastAz_deg - 180.0f) st->scan++;
+    else if (wrap) st->scan++;
     pri->scanNumber = st->scan;
 
     st->have = 1;

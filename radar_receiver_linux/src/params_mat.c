@@ -190,10 +190,12 @@ int radar_parameters_write(const char *path, const RadarConfig *cfg, const Runti
         SC(s, "nlmsEps", cfg->slcNlmsEps);
         SC(s, "nlmsLoading_dB", cfg->slcNlmsLoading_dB);
         SC(s, "weightMemory_pri", cfg->slcWeightMemory);
-        for (int p = 0; p < N_PULSES; p++) {             /* training samples: 1-based DDC samples */
+        for (int p = 0; p < N_PULSES; p++) {             /* training: aligned DDC sample and compressed cell, 1-based */
             char nm[40];
             snprintf(nm, sizeof nm, "%sTrainFirstSample", p ? "long" : "short");
             SC(s, nm, cfg->pulse[p].enable ? cfg->pulse[p].slcTrainFirst + 1 : NAN);
+            snprintf(nm, sizeof nm, "%sTrainFirstCell", p ? "long" : "short");
+            SC(s, nm, cfg->pulse[p].enable ? cfg->pulse[p].slcTrainFirst - cfg->pulse[p].rxFirst + 1 : NAN);
             snprintf(nm, sizeof nm, "%sTrainCount", p ? "long" : "short");
             SC(s, nm, cfg->pulse[p].enable ? cfg->pulse[p].slcTrainCount : 0);
         }

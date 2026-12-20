@@ -221,6 +221,8 @@ if(ZLIB_FOUND)
 endif()
 if(RADAR_OPENMP AND OpenMP_C_FOUND)
     target_link_libraries(radar_generate_ddc PRIVATE OpenMP::OpenMP_C)
+elseif(NOT MSVC)
+    target_compile_options(radar_generate_ddc PRIVATE -Wno-unknown-pragmas)
 endif()
 if(NOT WIN32)
     target_link_libraries(radar_generate_ddc PRIVATE m)
@@ -332,9 +334,9 @@ if(RADAR_BUILD_TESTS)
     # own carriers with the clutter filter up to 50 km and a CPI of 96 pulses, the TOMHT tracker,
     # the scan-to-scan PRF, radar mode 1, radar mode 7 with only the long pulse, radar mode 2 (short pulse sent at
     # 11 us, receive windows set in the PRI), the Blackman Doppler window and "agility": stagger pair 3,
-    # phase codes 2 / 4 and a manual DDC record (1800 samples from 0 us)
+    # phase codes 2 / 4 and a manual DDC record (1820 samples from 0 us)
     foreach(variant IN ITEMS short_off long_off carriers tomht scan2scan lfm_mode mode7 mode2 blackman agility slc
-                             ce nufft channels windows)
+                             ce nufft channels windows tvr_dual tvr_single)
         if(variant STREQUAL "short_off")
             set(stmt "cfg.wave.short.enable = false;")
         elseif(variant STREQUAL "long_off")
@@ -347,8 +349,12 @@ if(RADAR_BUILD_TESTS)
             # scan-to-scan PRF: one set of slow-time settings per PRF, the switch (test_core)
             set(stmt "cfg.prf.mode = 'scan2scan';")
         elseif(variant STREQUAL "lfm_mode")
-            # radar mode 1 (LFM sub-pulses) selected after radar_config.m
+            # radar mode 1 (single LFM pulse) selected after radar_config.m
             set(stmt "cfg.modes.active = 1; cfg = apply_radar_mode(cfg);")
+        elseif(variant STREQUAL "tvr_dual")
+            set(stmt "cfg.udp.format = 'vbdr'; cfg.board.operationMode = 0;")
+        elseif(variant STREQUAL "tvr_single")
+            set(stmt "cfg.udp.format = 'vbdr'; cfg.modes.active = 1; cfg = apply_radar_mode(cfg);")
         elseif(variant STREQUAL "mode2")
             # radar mode 2: every setting of its mode file (timing, receive windows, processing)
             set(stmt "cfg.modes.active = 2; cfg = apply_radar_mode(cfg);")
@@ -370,7 +376,7 @@ if(RADAR_BUILD_TESTS)
             # LFM mode with a Kaiser range window and a Taylor Doppler window
             set(stmt "cfg.modes.active = 1; cfg = apply_radar_mode(cfg); cfg.proc.rangeWindow = 'kaiser'; cfg.proc.dopplerWindow = 'taylor';")
         elseif(variant STREQUAL "agility")
-            set(stmt "cfg.prf.mode = 'staggered'; cfg.prf.staggerSet = 3; cfg.wave.short.codeIndex = 2; cfg.wave.long.codeIndex = 4; cfg.rx.manualDdc = true; cfg.rx.nDdc = 1800; cfg.rx.ddcT0_s = 0;")
+            set(stmt "cfg.prf.mode = 'staggered'; cfg.prf.staggerSet = 3; cfg.wave.short.codeIndex = 2; cfg.wave.long.codeIndex = 4; cfg.rx.manualDdc = true; cfg.rx.nDdc = 1820; cfg.rx.ddcT0_s = 0;")
         else()
             # mode7: the last of the 8 modes, with only the long pulse (the short one switched off)
             set(stmt "cfg.modes.available = [0 1 2 3 4 5 6 7]; cfg.modes.active = 7; cfg = apply_radar_mode(cfg); cfg.wave.short.enable = false;")
@@ -391,6 +397,12 @@ if(RADAR_BUILD_TESTS)
     set_tests_properties(generate_ddc PROPERTIES FIXTURES_SETUP generated_ddc)
     set_tests_properties(generated_ddc_files PROPERTIES FIXTURES_REQUIRED generated_ddc)
 
+    # The 2 MHz mode-0 record would truncate the long receive window at 4 MHz.
+    add_test(NAME reject_short_ddc_record COMMAND radar_generate_ddc --quiet --no-raw --max-pulses 1
+             --out ${CMAKE_CURRENT_BINARY_DIR}/short_ddc --set "cfg.ddc.outputRate_Hz = 4e6;")
+    set_tests_properties(reject_short_ddc_record PROPERTIES
+                         PASS_REGULAR_EXPRESSION "cfg.wave.long.rxEnd_s is after the last DDC sample")
+
     # the board commands and the Radar Settings (localhost, radar_config.m of this project)
     add_executable(test_board tests/test_board.c)
     target_link_libraries(test_board PRIVATE radar_board)
@@ -399,7 +411,9 @@ if(RADAR_BUILD_TESTS)
     add_test(NAME live_sim_fast COMMAND radar_live_sim --quiet --no-board --fidelity fast --max-pulses 300 --port 50471
              --set "cfg.ant.nElements = 1;" --set "cfg.clutter.enable = false;")
     add_test(NAME live_sim_vbdr COMMAND radar_live_sim --quiet --no-board --format vbdr --max-pulses 20 --speed 0.1 --port 50472
-             --set "cfg.sim.sectors_deg = [0 1];" --set "cfg.rx.nChannelsUsedDbf = 1:4;")
+             --set "cfg.sim.sectors_deg = [0 1];" --set "cfg.ant.nElements = 1;")
+    add_test(NAME live_sim_vbdr_single COMMAND radar_live_sim --quiet --no-board --fidelity fast --format vbdr
+             --max-pulses 20 --port 50473 --set "cfg.modes.active = 1; cfg = apply_radar_mode(cfg); cfg.ant.nElements = 1;")
     add_executable(test_udp_input tests/test_udp_input.c)
     target_link_libraries(test_udp_input PRIVATE radar_core)
     add_test(NAME udp_input COMMAND test_udp_input)

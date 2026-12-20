@@ -35,10 +35,11 @@
 typedef struct {
     int nR, nCells, nSlots, nMtiOut;
     float *segRe, *segIm;       /* DDC samples of this sub-pulse [ch][n]          */
-    float *beamRe, *beamIm;     /* beamformer output [beam][n] (after the SLC: its output) */
+    int nMfRows;                /* beams, then the auxiliary channels if SLC is enabled */
+    float *beamRe, *beamIm;     /* pulse compression input [nMfRows][ddcCount] */
     /* sidelobe canceller (cfg->slcEnabled) */
-    float  *auxRe, *auxIm;      /* auxiliary elements [aux][n] (zero outside the receive interval) */
-    double *trMRe, *trMIm;      /* training samples of the main channels [beam][K] (DBF output)   */
+    float  *auxRe, *auxIm;      /* compressed auxiliary channels [aux][nRange] */
+    double *trMRe, *trMIm;      /* compressed training cells of the main channels [beam][K] */
     double *trARe, *trAIm;      /* training samples of the auxiliary elements [aux][K]           */
     double *slcRRe, *slcRIm;    /* QRD: upper triangular R [aux][aux] (QRD-RLS: kept over the PRIs) */
     double *slcZRe, *slcZIm;    /* QRD: z [aux][beam]                                           */
@@ -49,7 +50,7 @@ typedef struct {
     double *slcX, *slcD;        /* Givens work: a row [2*aux], the beams [2*beam]                 */
     double *slcEig;             /* smallest eigenvalue: [2aux x 2aux]                            */
     int     slcStarted;         /* QRD-RLS / NLMS: state from an earlier PRI                    */
-    float *cpiRe, *cpiIm;       /* matched filter outputs of the newest nMtiTaps
+    float *cpiRe, *cpiIm;       /* compressed beams after optional SLC of the newest nMtiTaps
                                    pulses (all the MTI needs) [mfSlot][cell]      */
     float *mtiRe, *mtiIm;       /* MTI outputs [cell block][slot][CELL_BLOCK]     */
     int    last, count, nPushed;            /* CPI buffer state                   */
@@ -174,10 +175,9 @@ static inline float P_at(const PulseState *s, int d, int b, int r)
 void load_channels(const PulseConfig *pc, const PriData *pri, const int *ch, int nCh, float *outRe, float *outIm);
 void load_segment(const RadarConfig *cfg, const PulseConfig *pc, const PriData *pri, PulseState *s);
 void beamform(const RadarConfig *cfg, const PulseConfig *pc, PulseState *s, int nThreads);
-void sidelobe_canceller(const RadarConfig *cfg, const PulseConfig *pc, const PriData *pri, PulseState *s,
-                        int nThreads);
-int mf_fft_init(const RadarConfig *cfg, const PulseConfig *pc, PulseState *s, int method, int nThreads);
-void matched_filter(const RadarConfig *cfg, const PulseConfig *pc, PulseState *s, int slot, int nThreads);
+void sidelobe_canceller(const RadarConfig *cfg, const PulseConfig *pc, PulseState *s, int nThreads);
+int mf_fft_init(const PulseConfig *pc, PulseState *s, int method, int nThreads);
+void matched_filter(const PulseConfig *pc, PulseState *s, int slot, int nThreads);
 
 void cpi_buffer_reset(PulseState *s);
 int cpi_buffer_begin(PulseState *s, int nMtiTaps);

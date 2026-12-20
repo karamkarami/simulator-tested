@@ -43,7 +43,8 @@ Processor *processor_create(const RadarConfig *cfg, int nThreads)
         s->nCells = cfg->nBeams * s->nR;
         s->nSlots = cfg->cpiLength;
         s->nMtiOut = cfg->cpiLength - cfg->nMtiTaps + 1;
-        size_t seg = (size_t)nChUsed * pc->ddcCount, beams = (size_t)cfg->nBeams * pc->ddcCount;
+        s->nMfRows = cfg->nBeams + (cfg->slcEnabled ? cfg->nAux : 0);
+        size_t seg = (size_t)nChUsed * pc->ddcCount, beams = (size_t)s->nMfRows * pc->ddcCount;
         size_t cpi = (size_t)cfg->nMtiTaps * s->nCells;
         size_t mti = (size_t)(s->nCells + CELL_BLOCK - 1) / CELL_BLOCK * (maxCpi - cfg->nMtiTaps + 1) * CELL_BLOCK;
         size_t map = (size_t)maxNfft * s->nCells;
@@ -51,7 +52,7 @@ Processor *processor_create(const RadarConfig *cfg, int nThreads)
         s->beamRe = proc_calloc(beams, sizeof(float)); s->beamIm = proc_calloc(beams, sizeof(float));
         if (cfg->slcEnabled) {
             const size_t nA = (size_t)cfg->nAux, nB = (size_t)cfg->nBeams, K = (size_t)pc->slcTrainCount;
-            s->auxRe = proc_calloc(nA * pc->ddcCount, sizeof(float)); s->auxIm = proc_calloc(nA * pc->ddcCount, sizeof(float));
+            s->auxRe = proc_calloc(nA * s->nR, sizeof(float)); s->auxIm = proc_calloc(nA * s->nR, sizeof(float));
             s->trMRe = proc_calloc(nB * K, sizeof(double)); s->trMIm = proc_calloc(nB * K, sizeof(double));
             s->trARe = proc_calloc(nA * K, sizeof(double)); s->trAIm = proc_calloc(nA * K, sizeof(double));
             s->slcRRe = proc_calloc(nA * nA, sizeof(double)); s->slcRIm = proc_calloc(nA * nA, sizeof(double));
@@ -75,7 +76,7 @@ Processor *processor_create(const RadarConfig *cfg, int nThreads)
         if (cfg->snrNoise == SNR_NOISE_CFAR) s->noise = proc_calloc(map, sizeof(float));
         s->lastMedian = proc_calloc(cfg->nBeams, sizeof(float));
         cfar_init_counts(cfg, s);
-        if (mf_fft_init(cfg, pc, s, cfg->mfMethod, nThr) != 0) { processor_destroy(p); return NULL; }
+        if (mf_fft_init(pc, s, cfg->mfMethod, nThr) != 0) { processor_destroy(p); return NULL; }
         extractor_init(&s->ext, cfg->nfft, cfg->minHits, cfg->maxMiss);
         s->ext.nBeams = cfg->nBeams;
         cpi_buffer_reset(s);
@@ -245,6 +246,7 @@ static int pri_matches_config(const RadarConfig *cfg, const PriData *pri)
 {
     const int need = cfg->chNeeded > 0 ? cfg->chNeeded : cfg->nCh;
     if (pri->nCh < need || pri->nSamples < cfg->nDdc || !pri->iq) return 0;
+    if (pri->format == UDP_FORMAT_VBDR && pri->nSamples != cfg->nDdc) return 0;  /* mode-specific record */
     const uint32_t *idx[N_PULSES] = { pri->shortIdx, pri->longIdx };
     for (int i = 0; i < N_PULSES; i++) {
         const PulseConfig *pc = &cfg->pulse[i];
@@ -342,34 +344,39 @@ void processor_process(Processor *p, const PriData *pri, const ProcessorCallback
             const BlockOutput o = { LOG_DBF, i, cfg->nBeams, pc->nRange, cfg->nfft, pc->ddcCount, pc->ddcFirst,
                                     s->beamRe, s->beamIm, pri->pulseNumber };
             cb->block(cb->user, &o);
-            t0 = now_seconds();
         }
         if (profileKind == PROFILE_DBF) profile_add(p, i, s);   /* (the display's time, not the block's) */
+
+        /* Compress both inputs of the canceller, including any padding for a
+         * mismatch filter. The optional SLC updates the new CPI slot in place. */
+        t0 = now_seconds();
+        if (cfg->slcEnabled) {
+            const size_t offset = (size_t)cfg->nBeams * pc->ddcCount;
+            load_channels(pc, pri, cfg->chSlc, cfg->nAux, s->beamRe + offset, s->beamIm + offset);
+        }
+        const int slot = cpi_buffer_begin(s, cfg->nMtiTaps);
+        matched_filter(pc, s, s->mfLast, p->nThreads);
+        p->timing.mf_ms += elapsed_ms(&t0);
+        const size_t firstCell = (size_t)s->mfLast * s->nCells;
+        if ((p->logMask & LOG_MF) && cb && cb->block) {
+            const BlockOutput o = { LOG_MF, i, cfg->nBeams, pc->nRange, cfg->nfft, 0, 0,
+                                    s->cpiRe + firstCell, s->cpiIm + firstCell, pri->pulseNumber };
+            cb->block(cb->user, &o);
+        }
+        if (profileKind == PROFILE_MF) profile_add(p, i, s);
         if (cfg->slcEnabled) {                                  /* sidelobe canceller (in place) */
             t0 = now_seconds();
-            sidelobe_canceller(cfg, pc, pri, s, p->nThreads);
+            sidelobe_canceller(cfg, pc, s, p->nThreads);
             p->timing.slc_ms += elapsed_ms(&t0);
             if ((p->logMask & LOG_SLC) && cb && cb->block) {
-                const BlockOutput o = { LOG_SLC, i, cfg->nBeams, pc->nRange, cfg->nfft, pc->ddcCount, pc->ddcFirst,
-                                        s->beamRe, s->beamIm, pri->pulseNumber };
+                const BlockOutput o = { LOG_SLC, i, cfg->nBeams, pc->nRange, cfg->nfft, 0, 0,
+                                        s->cpiRe + firstCell, s->cpiIm + firstCell, pri->pulseNumber };
                 cb->block(cb->user, &o);
-                t0 = now_seconds();
             }
             if (profileKind == PROFILE_SLC) profile_add(p, i, s);
         }
-        const int slot = cpi_buffer_begin(s, cfg->nMtiTaps);
-        matched_filter(cfg, pc, s, s->mfLast, p->nThreads);
-        if (profileKind == PROFILE_MF) profile_add(p, i, s);
-        if ((p->logMask & LOG_MF) && cb && cb->block) {
-            const double tl = now_seconds();
-            const BlockOutput o = { LOG_MF, i, cfg->nBeams, pc->nRange, cfg->nfft, 0, 0,
-                                    s->cpiRe + (size_t)s->mfLast * s->nCells, s->cpiIm + (size_t)s->mfLast * s->nCells,
-                                    pri->pulseNumber };
-            cb->block(cb->user, &o);
-            t0 += now_seconds() - tl;                       /* (not the time of the block) */
-        }
+        t0 = now_seconds();
         cpi_buffer_push(s, cfg, pri, slot);
-        p->timing.mf_ms += elapsed_ms(&t0);
 
         /* slow time */
         if (s->count >= cfg->nMtiTaps) mti_newest(cfg, pc, s);

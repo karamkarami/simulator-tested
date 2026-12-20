@@ -14,8 +14,9 @@ function results = run_radar_sim(cfg)
 %                            stages with decimation 10 and 6 (valid convolutions),
 %                            signed 16-bit I/Q output (optional recording to
 %                            <ddcFolder>/ddc_<n>.mat, cfg.io.saveDdc, and UDP streaming)
+%                            TVR also sends and records the real IF gate in hdr.spectrum.
 %     4. DBF               : 48 elements -> 21 elevation beams (off for 1 element)
-%     5. Matched filter    : per beam (valid convolution, Taylor window for LFM)
+%     5. Pulse compression : per beam and auxiliary element, then optional SLC
 %     6. CPI buffers       : circular buffers holding the pulses of one CPI (the
 %                            time a target stays in the 3 dB azimuth beam)
 %     7. MTI + Doppler     : 3-pulse canceller + FFT over the CPI (fixed PRF), or
@@ -39,10 +40,10 @@ function results = run_radar_sim(cfg)
 %   results.plots holds the extracted plots (time, azimuth, range, elevation,
 %   ambiguous radial velocity, SNR, pulse type). results.tracker holds the
 %   tracks at the end and the log of all track updates (track_update.m).
-%   results.timing_us is the mean time per PRI of DBF, matched filter, MTI,
+%   results.timing_us is the mean time per PRI of DBF, pulse compression, MTI,
 %   Doppler, detection (CFAR + pruning), peak interpolation, plot extractor,
 %   tracking, console output (progress lines) and display (PPI updates and the
-%   video of the PPI) [us].
+%   video of the PPI) [us]. When enabled, SLC time is appended as entry 11.
 %   results.priTime_s is the time of every simulated PRI (simulation,
 %   processing, display): with cfg.udp.enable the DDC output of
 %   one PRI is sent per loop, so this is also the period of the UDP stream.
@@ -121,7 +122,7 @@ end
 plots = [];
 tracker = track_init(sys.track);
 slcState = struct('short', [], 'long', []);   % sidelobe canceller: weights / QRD state per sub-pulse
-blockUs = zeros(1, 10);                    % accumulated time of the blocks, console, display [us]
+blockUs = zeros(1, 10 + sys.slc.enable);   % preserve indices 1:10, optional SLC in 11
 nProcessed = 0;
 wasActive = false;
 % Plot extraction options: minimum azimuth extent -> minimum number of CPI detections
@@ -132,7 +133,7 @@ flushOpt = extractOpt;
 flushOpt.flush = true;
 
 clipSum = 0;  clipMax = 0;  clipWarned = false;     % ADC overload (adc_overload.m)
-timingPrev = struct('us', zeros(1, 10), 'n', 0);      % block times at the previous display update
+timingPrev = struct('us', blockUs, 'n', 0);            % block times at the previous display update
 priTime = nan(1, sched.nPulses);                    % time of every simulated PRI (= the UDP send period)
 
 tLast = 0;                                          % time of the newest processed PRI
@@ -208,6 +209,9 @@ for k = 1:sched.nPulses
 
     % 2) Raw data recording
     hdr = pulse_header(sys, sched, k);
+    if strcmp(sys.vbdr.format, 'vbdr')
+        hdr.spectrum = udp_vbdr_spectrum(sys, targets, t, az);
+    end
     if cfg.io.saveRaw
         save_pulse_file(cfg.io.rawFolder, cfg.io.matFormat, hdr, adcData);
     end
@@ -226,7 +230,7 @@ for k = 1:sched.nPulses
         ppi.video = ppi_video_add(ppi.video, I(:, sys.chDbf), Q(:, sys.chDbf), az, t);   % the DBF elements
         blockUs(10) = blockUs(10) + 1e6*toc(tb);
     end
-    prof = {[], []};                                    % DBF / MF output of the selected beam (PPI)
+    prof = {[], []};                                    % DBF / MF / SLC output of the selected beam (PPI)
     mfOut = struct('short', [], 'long', []);            % recordings of this PRI (cfg.io.saveMf / saveDoppler)
     dopOut = struct('short', [], 'long', []);
     bb = complex(single(I(:, sys.chDbf)), single(Q(:, sys.chDbf)));   % the DBF elements (cfg.rx.nChannelsUsedDbf)
@@ -249,22 +253,23 @@ for k = 1:sched.nPulses
         end
         blockUs(1) = blockUs(1) + 1e6*toc(tb);
         if strcmp(want.raw, 'dbf'), prof{i} = bm(min(want.beam, size(bm, 1)), :); end
-        if sys.slc.enable                               % sidelobe canceller (counted in the DBF time)
-            tb = tic;
-            tr = bb(wv.slcTrainIdx, :);                 % training samples of the main channels
-            if sys.dbf.enabled, mainTrain = digital_beamforming(tr, sys.dbf.W); else, mainTrain = tr.'; end
-            [bm, slcState.(p)] = sidelobe_canceller(slcState.(p), bm, ddc_segment(bbAux, wv).', mainTrain, ...
-                                                     bbAux(wv.slcTrainIdx, :).', sys.slc);
-            blockUs(1) = blockUs(1) + 1e6*toc(tb);
-            if strcmp(want.raw, 'slc'), prof{i} = bm(min(want.beam, size(bm, 1)), :); end
-        end
         tb = tic;
         rp = matched_filter(bm, wv);                    % [nBeams x nRange]
+        if sys.slc.enable
+            aux = matched_filter(ddc_segment(bbAux, wv).', wv);   % identical taps and range alignment
+        end
         blockUs(2) = blockUs(2) + 1e6*toc(tb);
         if strcmp(want.raw, 'mf'), prof{i} = rp(min(want.beam, size(rp, 1)), :); end
         if saveMf, mfOut.(p) = rp; end
         if k == cfg.display.rangeProfilePulse
             plot_range_profile(rp, wv, cfg.display.rangeProfileAxis);
+        end
+        if sys.slc.enable
+            tb = tic;
+            train = wv.slcTrainIdx;
+            [rp, slcState.(p)] = sidelobe_canceller(slcState.(p), rp, aux, rp(:, train), aux(:, train), sys.slc);
+            blockUs(11) = blockUs(11) + 1e6*toc(tb);
+            if strcmp(want.raw, 'slc'), prof{i} = rp(min(want.beam, size(rp, 1)), :); end
         end
 
         tb = tic;                                       % CPI buffer and clutter filter
@@ -319,7 +324,7 @@ for k = 1:sched.nPulses
         dopOut.azCenter_deg = info.azCenter_deg;  dopOut.tCenter_s = info.tCenter_s;
         save_block_file(cfg.io.dopplerFolder, 'doppler', cfg.io.matFormat, hdr, dopOut);
     end
-    if any(strcmp(want.raw, {'dbf', 'slc', 'mf'}))      % DBF / SLC / MF output of the selected beam (display time)
+    if any(strcmp(want.raw, {'dbf', 'mf', 'slc'}))      % DBF / MF / SLC output of the selected beam (display time)
         tb = tic;
         ppi.video = ppi_video_add_row(ppi.video, ppi_profile_row(ppi.video, want.raw, prof), az, t);
         blockUs(10) = blockUs(10) + 1e6*toc(tb);
@@ -402,9 +407,11 @@ if cfg.console.enable
     if sys.track.enable && cfg.console.plots
         print_tracks(tracker);
     end
-    fprintf(['Mean processing time per PRI [us]: DBF%s %.0f, matched filter %.0f, MTI %.0f, Doppler %.0f, ' ...
+    fprintf('Mean processing time per PRI [us]: DBF %.0f, pulse compression %.0f, ', results.timing_us(1:2));
+    if sys.slc.enable, fprintf('SLC %.0f, ', results.timing_us(11)); end
+    fprintf(['MTI %.0f, Doppler %.0f, ' ...
              'CFAR %s + pruning %.0f, peak interpolation %.0f, extractor %.0f, tracking %.0f, console %.0f, ' ...
-             'display %.0f\n'], slc_label(sys), results.timing_us(1:4), sys.cfar.label, results.timing_us(5:10));
+             'display %.0f\n'], results.timing_us(3:4), sys.cfar.label, results.timing_us(5:10));
     fprintf('%d PRIs simulated and processed in %.1f s (%.1f ms per PRI)\n', nProcessed, ...
         results.runTime_s, 1e3*results.runTime_s/max(nProcessed, 1));
 end
@@ -559,9 +566,4 @@ while i <= numel(ch)
     i = j + 1;
 end
 if isempty(t), t = 'none'; end
-end
-
-function t = slc_label(sys)
-t = '';
-if sys.slc.enable, t = ' + SLC'; end
 end

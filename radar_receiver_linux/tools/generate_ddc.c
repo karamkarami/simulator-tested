@@ -57,6 +57,7 @@
 #include "mat_file.h"
 #include "mat_write.h"
 #include "mfile.h"
+#include "ddc_files.h"
 
 #include <errno.h>
 #include <math.h>
@@ -456,7 +457,7 @@ static double mod360(double a) { double r = fmod(a, 360.0); if (r < 0) r += 360.
 
 typedef struct {
     const char *name;
-    int    enable, phaseCode;
+    int    enable, phaseCode, codeIndex;
     double fc, lambda, fIF, fLO, radarConst;
     double width, bw, chip, tTx;
     double rx0, rx1;              /* receive window [start end) in the PRI [s] (inf = end of record) */
@@ -486,6 +487,7 @@ typedef struct {
     double fracScale;                /* 2^coefFracBits */
     double fsOut, fs1;
     int    nAdc, nDdc;
+    int    nSpectrum, codeIndex, rfIndex, prtIndex;  /* TVR real IF sample count and zero-based indices */
     int    m0;                       /* first ADC sample of the record (from the PRI start; < 0 before it) */
     double *cosNco, *msinNco;        /* 16-bit NCO values per ADC sample */
     double *loShift[2];              /* complex LO correction of sub-pulse p per ADC sample, NULL = 1 */
@@ -500,7 +502,7 @@ typedef struct {
     int    nJam;
     double *jamPow, *jamBw, *jamFc, *jamAz, *jamEl, *jamLambda;
     double *fLOs;                    /* receiver LO at every ADC sample (it follows the sub-pulses) */
-    Fft    jamFft;                   /* length >= nAdc: band limit of the jammer noise */
+    Fft    jamFft, spectrumFft;      /* band limit of jammer noise for each capture */
 } Radar;
 
 static void envelope(const Wave *w, double t, double *re, double *im)
@@ -644,7 +646,7 @@ static double stc_att(const double *curve, int rows, double R)
     return curve[2 * rows - 1];
 }
 
-static void setup(Radar *s)
+static void setup(Radar *s, int vbdr)
 {
     static const char *names[2] = { "short", "long" };
     char p[96];
@@ -725,6 +727,7 @@ static void setup(Radar *s)
         int sets[MAX_AVAILABLE];
         const int nSets = available_list("prf.availableStaggerSets", sets, "(T, w) pairs");
         const int set = chosen_from("prf.staggerSet", sets, nSets, "prf.availableStaggerSets");
+        s->prtIndex = set - 1;
         const MadeFor mfSt[1] = { { "nSets", { list_max(sets, nSets) }, 1 } };
         MatFile st = load_input("stagger", mfSt, 1);
         const MatVar *pv = find_pair(&st, "priVector_s", set);
@@ -846,6 +849,7 @@ static void setup(Radar *s)
             snprintf(p, sizeof p, "wave.%s.codeIndex", names[i]);
             snprintf(q, sizeof q, "wave.%s.availableCodes", names[i]);
             const int ci = chosen_from(p, avCodes[i], nAvCodes[i], q);
+            w->codeIndex = ci;
             snprintf(q, sizeof q, "%sCode", names[i]);
             const MatVar *cv = find_pair(&codes, q, ci);
             if (!cv) fail("cfg.wave.%s.availableCodes holds pair %d, but %s has no '%sCode_%d'.", names[i], ci,
@@ -925,10 +929,17 @@ static void setup(Radar *s)
         if (!(nSet >= 1) || nSet != floor(nSet))
             fail("cfg.rx.manualDdc = true needs cfg.rx.nDdc: the number of DDC samples per PRI (a whole number >= 1).");
         const double t0 = num_or("rx.ddcT0_s", halfSpan);
+        if (!isfinite(t0)) fail("cfg.rx.ddcT0_s must be a finite time in seconds.");
         s->m0 = (int)lround((t0 - halfSpan) * s->fs);
         s->nAdc = ((int)nSet - 1) * s->D1 * s->D2 + (s->L2 - 1) * s->D1 + s->L1;
-        if ((double)(s->m0 + s->nAdc) / s->fs > minPri + 1e-12)
+        const double recEnd = (double)(s->m0 + s->nAdc) / s->fs;
+        if (recEnd > minPri + 1e-12)
             fail("The manual DDC record (cfg.rx.nDdc, cfg.rx.ddcT0_s) ends after the shortest PRI (%.1f us).", minPri * 1e6);
+        for (int i = 0; i < 2; i++)
+            if (s->w[i].enable && s->w[i].rx1Set && s->w[i].rx1 > recEnd - halfSpan + 1e-12 &&
+                !num_or("rx.clipToRecord", 0))
+                fail("cfg.wave.%s.rxEnd_s is after the last DDC sample of the manual record "
+                     "(cfg.rx.nDdc, cfg.rx.ddcT0_s).", names[i]);
     }
     const double shortEnd = wl->enable ? wl->tTx : INFINITY;
     s->cosNco = xcalloc((size_t)s->nAdc, sizeof(double));
@@ -977,6 +988,35 @@ static void setup(Radar *s)
     const int n1 = (s->nAdc - s->L1) / s->D1 + 1;
     s->nDdc = (n1 - s->L2) / s->D2 + 1;
     s->ddcT0 = (double)s->m0 / s->fs + (s->L1 - 1) / 2.0 / s->fs + (s->L2 - 1) / 2.0 / s->fs1;
+    if (vbdr) {
+        const double mode = num("modes.active");
+        const double op = num_or("board.operationMode", 1);
+        const double port = num_or("udp.vbdr.port", VBDR_PORT);
+        if (op != 0 && op != 1) fail("TVR cfg.board.operationMode must be 0 or 1.");
+        if (!(port >= 1 && port <= 65535 && port == floor(port))) fail("Invalid cfg.udp.vbdr.port.");
+        if (has("rx.nChannelsUsedDbf") && !empty("rx.nChannelsUsedDbf") && num("rx.nChannelsUsedDbf") != 1)
+            fail("TVR VBDR carries only baseband element 1.");
+        if (has("rx.nChannelsUsedSlc") && !empty("rx.nChannelsUsedSlc"))
+            fail("TVR VBDR does not carry SLC elements.");
+        if (!vbdr_ddc_ok(s->nDdc, s->fsOut, s->ddcT0) || s->fs != 120e6 ||
+            mode != (s->nDdc == VBDR_SINGLE_IQ) || !wl->enable || ws->enable != (mode == 0))
+            fail("TVR VBDR requires mode 0 (1939 I/Q) or mode 1 (2221 I/Q), 120 MHz ADC and 2 MHz DDC.");
+        if ((ws->enable && fabs(ws->tTx) > 1e-12) || fabs(wl->tTx - (ws->enable ? 180e-6 : 0)) > 1e-12)
+            fail("TVR VBDR transmission times must match the zero-delay indices.");
+        if (minPri < (ws->enable ? 1075e-6 : 1175e-6) - 1e-12)
+            fail("TVR VBDR requires a PRI extending through the noise gate.");
+        if (wl->fc < 150e6 || wl->fc > 200e6 || fmod(wl->fc, 1e6) != 0 || (ws->enable && ws->fc != wl->fc) ||
+            wl->fc < num_or("fcMin_Hz", 150e6) || wl->fc > num_or("fcMax_Hz", 200e6))
+            fail("TVR VBDR requires one common whole-MHz carrier in 150 ... 200 MHz.");
+        const int shortCode = ws->enable ? ws->codeIndex : 0;
+        if (shortCode > 4 || wl->codeIndex > 4 || (shortCode && wl->codeIndex && shortCode != wl->codeIndex))
+            fail("TVR VBDR requires one shared phase-code pair (1 ... 4), or LFM.");
+        if (s->prtIndex > 3) fail("TVR VBDR requires a stagger set in 1 ... 4.");
+        s->nSpectrum = vbdr_spectrum_count(s->nDdc);
+        const int code = shortCode ? shortCode : wl->codeIndex;
+        s->codeIndex = code ? code - 1 : 0;
+        s->rfIndex = (int)(wl->fc / 1e6) - 150;
+    }
     for (int i = 0; i < 2; i++) {
         Wave *w = &s->w[i];
         w->rxFirst = w->rxLast = 0;
@@ -1047,6 +1087,11 @@ static void setup(Radar *s)
         int nF = 1;
         while (nF < s->nAdc) nF *= 2;
         fft_init(&s->jamFft, nF);
+        if (s->nSpectrum) {
+            nF = 1;
+            while (nF < s->nSpectrum) nF *= 2;
+            fft_init(&s->spectrumFft, nF);
+        }
     }
 }
 
@@ -1723,9 +1768,9 @@ static void run_ddc(const Radar *s, Work *wk)
 
 typedef struct { int pulse, scan, staggerIdx; double t, az, pri, prevPri; } Pri;
 
-/* Received signal, ADC, DDC of one PRI (generate_rx_signal.m, adc_sample.m, ddc.m); returns the
+/* Received signal and ADC of one capture (generate_rx_signal.m, adc_sample.m); returns the
  * fraction of the receive samples at full scale. */
-static double simulate_pri(const Radar *s, const Clutter *C, const Target *tg, int nTg, const Pri *pr, uint64_t seed,
+static double simulate_adc(const Radar *s, const Clutter *C, const Target *tg, int nTg, const Pri *pr, uint64_t seed,
                            Work *wk)
 {
     const int nAdc = s->nAdc, nCh = s->nCh;
@@ -1836,11 +1881,46 @@ static double simulate_pri(const Radar *s, const Clutter *C, const Target *tg, i
             double q = qround((double)v * s->lsbPerUnit, s);
             if (s->addAdcNoise) q = qround((double)(float)q + s->sigmaAdc * rng_normal(&rng), s);
             ad[k] = (int16_t)q;
-            if (s->rxSample[k] && (q >= s->fullScale - 1 || q <= -s->fullScale)) clipped++;
+            if (s->rxSample && s->rxSample[k] && (q >= s->fullScale - 1 || q <= -s->fullScale)) clipped++;
         }
     }
-    run_ddc(s, wk);
     return s->nRx ? (double)clipped / ((double)s->nRx * nCh) : 0.0;
+}
+
+static double simulate_pri(const Radar *s, const Clutter *C, const Target *tg, int nTg, const Pri *pr, uint64_t seed,
+                           Work *wk)
+{
+    const double clipped = simulate_adc(s, C, tg, nTg, pr, seed, wk);
+    run_ddc(s, wk);
+    return clipped;
+}
+
+/* The TVR spectrum gate is later than the DDC record. Sample its first
+ * 10 / 5 us at 120 MHz (145 ... 205 MHz), without modifying the I/Q noise
+ * sequence. Terrain clutter and STC belong to the processing windows. */
+static void simulate_spectrum(const Radar *s, const Target *tg, int nTg, const Pri *pr, uint64_t seed, int16_t *out)
+{
+    Radar gate = *s;
+    gate.nAdc = s->nSpectrum;
+    gate.nCh = 1;
+    gate.m0 = (s->nDdc == VBDR_DUAL_IQ ? 1000 : 1100) * 120;
+    gate.nRx = gate.stcOn = 0;
+    gate.rxSample = NULL;
+    gate.jamFft = s->spectrumFft;
+    double lo[VBDR_DUAL_IF], phases[2];
+    gate.fLOs = lo;
+    for (int k = 0; k < gate.nAdc; k++) lo[k] = 145e6;
+    for (int i = 0; i < 2; i++) {
+        gate.loShift[i] = NULL;
+        gate.w[i].fLO = 145e6;
+        gate.w[i].fIF = gate.w[i].fc - gate.w[i].fLO;
+    }
+    float x[VBDR_DUAL_IF];
+    Work wk = { 0 };
+    wk.x = x;
+    wk.adc = out;
+    wk.y1 = phases;
+    simulate_adc(&gate, NULL, tg, nTg, pr, seed ^ UINT64_C(0x53504543), &wk);
 }
 
 #ifndef RADAR_LIVE_SIM
@@ -1864,7 +1944,8 @@ static void mkdir_p(const char *path)
 
 /* pulse_header.m */
 static void write_file(const char *folder, const char *prefix, int compressed, const Radar *s, const Pri *pr,
-                       const char *varA, const int16_t *a, size_t rows, const char *varB, const int16_t *b)
+                       const char *varA, const int16_t *a, size_t rows, const char *varB, const int16_t *b,
+                       const int16_t *spectrum)
 {
     char path[4200];
     snprintf(path, sizeof path, "%s/%s_%07d.mat", folder, prefix, pr->pulse);
@@ -1886,7 +1967,15 @@ static void write_file(const char *folder, const char *prefix, int compressed, c
     const double *vals[19] = { &v_pulse, &v_scan, &v_t, &v_az, &v_pri, &v_st, &v_fs, &v_fif, &v_fc, &v_rx0, sTx, lTx,
                                &v_dfs, &v_t0, sIdx, lIdx, &sFc, &lFc, &v_prev };
     const int n[19] = { 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 2, 2, 1, 1, 2, 2, 1, 1, 1 };
-    mat_write_struct(w, "hdr", 19, names, vals, n);
+    MatStruct *hdr = mat_struct_new();
+    for (int i = 0; i < 19; i++) mat_struct_double(hdr, names[i], vals[i], 1, (size_t)n[i]);
+    if (spectrum) {
+        mat_struct_scalar(hdr, "codeIndex", s->codeIndex);
+        mat_struct_scalar(hdr, "rfIndex", s->rfIndex);
+        mat_struct_scalar(hdr, "prtIndex", s->prtIndex);
+        mat_struct_int16(hdr, "spectrum", spectrum, (size_t)s->nSpectrum, 1);
+    }
+    mat_write_tree(w, "hdr", hdr);
     if (mat_write_close(w) != 0) { fprintf(stderr, "radar_generate_ddc: error writing %s\n", path); exit(1); }
 }
 
@@ -1906,7 +1995,9 @@ static int run(const Options *opt)
     Target *tg = NULL;
     int nTg = 0;
     const double t0 = now_s();
-    setup(&s);
+    const char *format = str_or("udp.format", "rddc");
+    if (!same_text(format, "rddc") && !same_text(format, "vbdr")) fail("cfg.udp.format must be 'rddc' or 'vbdr'.");
+    setup(&s, same_text(format, "vbdr"));
     const uint64_t seed = (uint64_t)(int64_t)num("sim.seed");
     Rng rng;
     rng_seed(&rng, seed, 0xFFFFFFFFFFFFULL);              /* setup stream: scenario, RCS, clutter map */
@@ -2043,8 +2134,12 @@ static int run(const Options *opt)
         for (int j = 0; j < nActive; j++) {
             const Pri *pr = &sched[active[j]];
             clip[j] = simulate_pri(&s, C, tg, nTg, pr, seed, &wk);
-            if (saveRaw) write_file(rawDir, "pulse", compressed, &s, pr, "adcData", wk.adc, (size_t)s.nAdc, NULL, NULL);
-            write_file(ddcDir, "ddc", compressed, &s, pr, "I", wk.I, (size_t)s.nDdc, "Q", wk.Q);
+            int16_t spectrum[VBDR_DUAL_IF];
+            if (s.nSpectrum) simulate_spectrum(&s, tg, nTg, pr, seed, spectrum);
+            if (saveRaw) write_file(rawDir, "pulse", compressed, &s, pr, "adcData", wk.adc, (size_t)s.nAdc,
+                                    NULL, NULL, s.nSpectrum ? spectrum : NULL);
+            write_file(ddcDir, "ddc", compressed, &s, pr, "I", wk.I, (size_t)s.nDdc,
+                       "Q", wk.Q, s.nSpectrum ? spectrum : NULL);
             #pragma omp critical(progress)
             {                                            /* (OpenMP 2.0: also MSVC) */
                 const int d = ++done;

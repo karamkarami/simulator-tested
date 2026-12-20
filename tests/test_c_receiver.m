@@ -23,12 +23,12 @@ function [ok, cmp] = test_c_receiver(prfMode, receiverBin, port, targetIdx, repl
 %   cfarMethod: '2d' (default), 'range' or 'doppler' (cfg.cfar.method).
 %   cfarType: 'ca' (default), 'go', 'so' or 'os' (cfg.cfar.type).
 %   trackMethod: 'ekf' (default) or 'pmbm' (cfg.track.method).
-%   radarMode: radar mode (default 1 'lfm_mode'; e.g. 2: the short pulse sent at
+%   radarMode: radar mode (default 3, dual LFM; e.g. 2: the short pulse sent at
 %   11 us and receive windows set in the PRI, modes/radar_config_mode_2.m); its
 %   settings, then prfMode, cfarMethod, cfarType and trackMethod.
 %   overrides: further settings {path, value; ...} applied last, e.g.
 %   {'prf.staggerSet', 3; 'wave.short.codeIndex', 2; 'rx.manualDdc', true;
-%    'rx.nDdc', 1800; 'rx.ddcT0_s', 0} (the output folder gets the suffix _custom).
+%    'rx.nDdc', 1820; 'rx.ddcT0_s', 0} (the output folder gets the suffix _custom).
 %   The tracks of both programs are compared as well: the same track
 %   numbers, update by update, with positions within 20 m.
 %   Needs a POSIX shell (Linux, macOS) to start the receiver in the background.
@@ -45,7 +45,7 @@ if nargin < 5, replayOnly = false; end
 if nargin < 6 || isempty(cfarMethod), cfarMethod = '2d'; end
 if nargin < 7 || isempty(cfarType), cfarType = 'ca'; end
 if nargin < 8 || isempty(trackMethod), trackMethod = 'ekf'; end
-if nargin < 9 || isempty(radarMode), radarMode = 1; end
+if nargin < 9 || isempty(radarMode), radarMode = 3; end
 if nargin < 10, overrides = cell(0, 2); end
 if ~exist(receiverBin, 'file')
     error('C receiver %s not found: build it first (radar_receiver_<os>/README.md)', receiverBin);
@@ -53,7 +53,7 @@ end
 
 %% Configuration: the six-target scenario, DDC output streamed over UDP
 cfg = lfm_mode_config();
-if radarMode ~= 1
+if radarMode ~= 3
     cfg.modes.available = unique([cfg.modes.available(:).', radarMode]);
     cfg.modes.active = radarMode;
     cfg = apply_radar_mode(cfg);
@@ -70,7 +70,7 @@ for j = 1:size(overrides, 1)
 end
 cfg.targets         = six_targets_scenario();
 if strcmp(prfMode, 'scan2scan'), cfg.sim.nScans = 2; end   % the second scan has the second PRF
-modeTag = '';  if radarMode ~= 1, modeTag = sprintf('_mode%d', radarMode); end
+modeTag = '';  if radarMode ~= 3, modeTag = sprintf('_mode%d', radarMode); end
 if ~isempty(overrides), modeTag = [modeTag '_custom']; end
 cfg.io.outFolder    = fullfile(root, 'output', ['c_receiver_' prfMode '_' cfarType '_' cfarMethod '_' trackMethod modeTag]);
 cfg.io.saveRaw      = false;

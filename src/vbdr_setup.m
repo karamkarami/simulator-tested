@@ -1,18 +1,6 @@
-function v = vbdr_setup(cfg, nDdc, chUsed)
-%VBDR_SETUP  Layout of the VBDR stream of the mode and the board settings, with their checks.
-%   v = VBDR_SETUP(cfg, nDdc, chUsed) (setup_radar.m: sys.vbdr) for the DDC record of nDdc
-%   samples per PRI. Fields:
-%     format        'rddc' or 'vbdr' (cfg.udp.format)
-%     payloadBytes  bytes of the half-stream per packet (cfg.udp.vbdr.payloadBytes)
-%     nPackets      packets per stream (both halves; cfg.udp.vbdr.nPackets or computed)
-%     halfBytes     bytes of a half-stream: 64 (32 uint16 parameters) + 8*nDdc (2 channels x I, Q int16)
-%     fcMin_Hz, fcMax_Hz, f1, f2   carrier range and the F1 / F2 register values (carrier - fcMin
-%                   in MHz; NaN when the carrier is not a whole MHz in the range or the sub-pulse is off)
-%     stcOptions, stc, gainOptions, gain   board settings of the mode (1 x 4: Main, J1, J2, J3)
-%     nOperationModes, operationMode       (cfg.board)
-%   With cfg.udp.format = 'vbdr' the stream carries 4 channels (the receiver processes at most
-%   these) and the carriers of the enabled sub-pulses must be whole MHz in [fcMin_Hz, fcMax_Hz]
-%   (at most 255 MHz above fcMin_Hz). README "VBDR stream and board control".
+function v = vbdr_setup(cfg, sys, priMin)
+%VBDR_SETUP  Validate TVR sample timing and register values for the active mode.
+%   RDDC retains the simulator's independent carrier, gain and STC settings.
 v.format = 'rddc';
 if isfield(cfg, 'udp') && isfield(cfg.udp, 'format') && ~isempty(cfg.udp.format)
     v.format = lower(cfg.udp.format);
@@ -22,28 +10,39 @@ if ~ischar(v.format) || ~any(strcmp(v.format, {'rddc', 'vbdr'}))
 end
 isVbdr = strcmp(v.format, 'vbdr');
 
-% layout of the stream
-v.payloadBytes = 1400;
-nPk = [];
-if isfield(cfg, 'udp') && isfield(cfg.udp, 'vbdr')
-    if isfield(cfg.udp.vbdr, 'payloadBytes') && ~isempty(cfg.udp.vbdr.payloadBytes)
-        v.payloadBytes = cfg.udp.vbdr.payloadBytes;
+if isVbdr
+    v = udp_vbdr_layout(sys.mode.active);
+    v.format = 'vbdr';
+    if ~isequal(sys.chDbf, 1) || ~isempty(sys.chSlc)
+        error('TVR VBDR carries one IQ channel: cfg.rx.nChannelsUsedDbf must be 1 or [], with no SLC elements.');
     end
-    if isfield(cfg.udp.vbdr, 'nPackets'), nPk = cfg.udp.vbdr.nPackets; end
-end
-if ~isscalar(v.payloadBytes) || ~isreal(v.payloadBytes) || v.payloadBytes ~= round(v.payloadBytes) || ...
-        v.payloadBytes < 2 || v.payloadBytes > 65479
-    error('cfg.udp.vbdr.payloadBytes must be a whole number 2 ... 65479 (bytes per packet after the 28-byte label).');
-end
-v.halfBytes = 64 + 8*nDdc;
-v.nPackets = 2*ceil(v.halfBytes / v.payloadBytes);
-if ~isempty(nPk) && isVbdr && ~isequal(nPk, v.nPackets)
-    error(['cfg.udp.vbdr.nPackets = %s does not fit the DDC record of the mode: %d samples per PRI give ', ...
-           '2 x %d bytes, %d packets of %d bytes (2*ceil((64 + 8*nDdc)/payloadBytes)); set nPackets = %d ', ...
-           '(or [] = computed).'], mat2str(nPk), nDdc, v.halfBytes, v.nPackets, v.payloadBytes, v.nPackets);
-end
-if v.nPackets > 65535
-    error('cfg.udp.vbdr.payloadBytes = %d gives %d packets per stream: use a larger payload.', v.payloadBytes, v.nPackets);
+    if ~isequal(sys.pulseOn, [v.mode == 0, true]) || sys.nDdc ~= v.nDdc || ...
+            sys.fsOut ~= v.ddcFs_Hz || sys.fs ~= v.spectrumFs_Hz || abs(sys.ddcT0_s - v.ddcT0_s) > 0.5/sys.fs + 1e-12
+        error('TVR VBDR mode %d requires %d IQ samples at 2 MHz, ddcT0_s = %.2f us and a 120 MHz ADC.', ...
+              v.mode, v.nDdc, v.ddcT0_s*1e6);
+    end
+    tx = [sys.wave.short.tTx_s sys.wave.long.tTx_s];
+    if any(abs(tx(sys.pulseOn) - (v.zeroDelayIdx - v.zeroDelayIdx(1))/sys.fsOut) > 1e-12)
+        error('TVR VBDR transmit times must match the zero-delay indices of mode %d.', v.mode);
+    end
+    if priMin < v.noiseEnd_s - 1e-12
+        error('TVR VBDR mode %d needs a PRI covering the noise gate through %.0f us.', v.mode, 1e6*v.noiseEnd_s);
+    end
+    port = field_or(field_or(cfg.udp, 'vbdr', struct()), 'port', 7121);
+    if ~isscalar(port) || ~isreal(port) || port ~= round(port) || port < 1 || port > 65535
+        error('cfg.udp.vbdr.port must be a UDP port in 1 ... 65535.');
+    end
+    v.port = port;
+    codes = [sys.wave.short.codeIndex sys.wave.long.codeIndex];
+    codes = codes(sys.pulseOn & codes > 0);
+    if any(codes > 4) || numel(unique(codes)) > 1
+        error('TVR VBDR needs one shared codeIndex, a phase-code pair in 1 ... 4.');
+    end
+    v.codeIndex = max([1 codes]) - 1;
+    v.prtIndex = max(0, sys.staggerSet - 1);
+    if v.prtIndex > 3
+        error('TVR VBDR needs a staggerSet in 1 ... 4.');
+    end
 end
 
 % carriers (F1 = short pulse, F2 = long pulse)
@@ -55,7 +54,6 @@ if ~isscalar(v.fcMin_Hz) || ~isscalar(v.fcMax_Hz) || ~(v.fcMin_Hz > 0) || ~(v.fc
            '(the F1 / F2 registers hold carrier - fcMin in MHz, one byte).']);
 end
 names = {'short', 'long'};
-regs = {'F1', 'F2'};
 f = [NaN NaN];
 for i = 1:2
     wv = cfg.wave.(names{i});
@@ -63,13 +61,18 @@ for i = 1:2
     fc = cfg.fc;
     if isfield(wv, 'fc_Hz') && ~isempty(wv.fc_Hz), fc = wv.fc_Hz; end
     ok = mod(fc, 1e6) == 0 && fc >= v.fcMin_Hz && fc <= v.fcMax_Hz;
+    if isVbdr && (~ok || fc < 150e6 || fc > 200e6)
+        error('TVR VBDR carrier cfg.wave.%s.fc_Hz must be a whole MHz in the configured range within 150 ... 200 MHz.', names{i});
+    end
     if ok
         f(i) = (fc - v.fcMin_Hz) / 1e6;
-    elseif isVbdr
-        error(['The %s-pulse carrier %.6g MHz (%s) is not a whole MHz in cfg.fcMin_Hz ... cfg.fcMax_Hz = ', ...
-               '%g ... %g MHz (the VBDR board sets it with %s).'], names{i}, fc/1e6, ...
-              ['cfg.wave.' names{i} '.fc_Hz or cfg.fc'], v.fcMin_Hz/1e6, v.fcMax_Hz/1e6, regs{i});
     end
+end
+if isVbdr
+    if sys.pulseOn(1) && f(1) ~= f(2)
+        error('TVR VBDR uses one RF index. Both carriers must be equal.');
+    end
+    v.rfIndex = (sys.wave.long.fc_Hz - 150e6) / 1e6;
 end
 v.f1 = f(1);
 v.f2 = f(2);
@@ -87,15 +90,13 @@ if ~isscalar(v.nOperationModes) || v.nOperationModes ~= round(v.nOperationModes)
         v.nOperationModes > 255
     error('cfg.board.nOperationModes must be a whole number 1 ... 255.');
 end
-if ~isscalar(v.operationMode) || v.operationMode ~= round(v.operationMode) || v.operationMode < 1 || ...
-        v.operationMode > v.nOperationModes
+if isVbdr
+    if ~isscalar(v.operationMode) || ~ismember(v.operationMode, [0 1])
+        error('TVR cfg.board.operationMode must be 0 (operational) or 1 (simulation).');
+    end
+elseif ~isscalar(v.operationMode) || v.operationMode ~= round(v.operationMode) || ...
+        v.operationMode < 1 || v.operationMode > v.nOperationModes
     error('cfg.board.operationMode must be a whole number 1 ... cfg.board.nOperationModes = %d.', v.nOperationModes);
-end
-
-if isVbdr && any(chUsed > 4)
-    error(['cfg.udp.format = ''vbdr'' carries 4 channels (CH1 main, CH2 ... CH4 = J1 ... J3): the element ', ...
-           'numbers of cfg.rx.nChannelsUsedDbf and cfg.rx.nChannelsUsedSlc must be 1 ... 4 (they use %s; ', ...
-           '[] = all cfg.ant.nElements elements of the DBF).'], mat2str(chUsed));
 end
 end
 

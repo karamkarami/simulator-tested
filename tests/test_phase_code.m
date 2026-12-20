@@ -5,7 +5,8 @@ function ok = test_phase_code()
 %      1 P4, one coefficient per chip). Every pair (cfg.wave.<pulse>.codeIndex)
 %      puts a target on its cell, its mismatch filter with lower sidelobes
 %      than its matched filter; the echo of another code through the filter of
-%      the selected one stays 8 dB or more below the peak of the matched code.
+%      the selected one stays below the peak by at least 5.9 / 10 dB for
+%      the TVR 13 / 58 chips and 8 dB for the original 25 / 150 chips.
 %   2. A target without noise through signal generation, ADC, DDC and pulse
 %      compression (1 element, 2 and 4 MHz DDC output, both sub-pulses): with
 %      the matched and with the mismatch filter the peak is on the range cell
@@ -18,9 +19,9 @@ function ok = test_phase_code()
 %      peak on the target cell, lower sidelobes than the chip-rate filter.
 %   4. Mismatch filters of 3x the code length (cfg.wave.<pulse>.mismatchLength):
 %      the same range cells and DDC output as with the matched filter, and a
-%      target near the edges of both receive intervals (5 and 23 km, 24 and
-%      79 km) is on its cell with lower sidelobes (within a pulse length of the
-%      peak: beyond 52.5 km the short-pulse echo of the same target is in the
+%      target near the edges of both receive intervals (3 and 9 km, 10 and
+%      99 km) is on its cell with lower sidelobes (within a pulse length of the
+%      peak: beyond 36.45 km the short-pulse echo of the same target is in the
 %      long-pulse interval) than with the matched filter and less than 1.5 dB
 %      loss.
 %   5. The whole chain (run_radar_sim) with phase codes and mismatch filters:
@@ -62,7 +63,7 @@ ok = report(sprintf('default file: %d code / mismatch pairs per sub-pulse, code 
 
 %% 1b) code agility: every pair on the target cell with lower sidelobes than its matched filter;
 % the echo of another code through the filter of the selected one stays well below the peak
-R = struct('short', 15e3, 'long', 45e3);
+R = struct('short', 6e3, 'long', 25e3);
 good = true;
 txt = {};
 for k = 1:nCodes
@@ -78,28 +79,19 @@ for k = 1:nCodes
 end
 ok = report(sprintf('code agility, codes 1 ... %d: target on its cell, mismatch filter lower sidelobes (%s)', ...
             nCodes, strjoin(txt, '; ')), good) && ok;
-worst = -inf;
-for p = {'short', 'long'}
-    N = round(cfg.wave.(p{1}).width_s / cfg.wave.(p{1}).chip_s);
-    for j = 1:nCodes
-        for k = 1:nCodes
-            if j == k, continue; end
-            cj = f.(sprintf('%sCode_%d', p{1}, j));  hk = f.(sprintf('%sMismatch_%d', p{1}, k));
-            ck = f.(sprintf('%sCode_%d', p{1}, k));
-            worst = max(worst, 20*log10(max(abs(conv(cj, hk))) / max(abs(conv(ck, hk)))));
-        end
-    end
-end
-ok = report(sprintf('code agility: another code through the mismatch filter of the selected one at most %.1f dB', worst), ...
-            worst < -8) && ok;
+% The shorter TVR codes have different cross-correlation peaks. Check the
+% original 25 / 150-chip set independently, with its original limits.
+ok = check_isolation(f, nCodes, [5.9 10]) && ok;
+legacy = load(fullfile(root, 'inputs', 'phase_code.mat'));
+ok = check_isolation(legacy, legacy.madeFor.nCodes, [8 8]) && ok;
 
 %% 2) a target through the chain, matched and mismatch filter
-R = struct('short', 15e3, 'long', 45e3);
 for rate = [2e6 4e6]
     res = struct();
     for comp = {'matched', 'mismatch'}
         c = cfg;
         c.ddc.outputRate_Hz = rate;
+        if rate ~= 2e6, c.rx.manualDdc = false; end    % TVR's record length is specific to 2 MHz
         for p = {'short', 'long'}, c.wave.(p{1}).compression = comp{1}; end
         res.(comp{1}) = compress_target(c, R);
     end
@@ -150,7 +142,7 @@ ok = report(sprintf(['3x mismatch filters (%d and %d taps): same DDC output (%d 
                      'range cells (%.2f ... %.2f km, %.2f ... %.2f km) as the matched filters'], ...
                     numel(sys3.wave.short.mfTaps), numel(sys3.wave.long.mfTaps), sys3.nDdc, ...
                     sys3.wave.short.range_m([1 end])/1e3, sys3.wave.long.range_m([1 end])/1e3), good) && ok;
-for edge = {struct('short', 5e3, 'long', 24e3), struct('short', 23e3, 'long', 79e3)}
+for edge = {struct('short', 3e3, 'long', 10e3), struct('short', 9e3, 'long', 99e3)}
     a = compress_target(cfg, edge{1});
     b = compress_target(c3, edge{1});
     for p = {'short', 'long'}
@@ -196,6 +188,26 @@ else
 end
 delete(c3.files.phaseCode);
 fprintf('Phase codes, matched and mismatch filters: %s\n', ternary(ok, 'PASS', 'FAIL'));
+end
+
+function ok = check_isolation(f, nCodes, minIsolation)
+names = {'short', 'long'};
+ok = true;
+for p = 1:2
+    worst = -inf;
+    for k = 1:nCodes
+        hk = f.(sprintf('%sMismatch_%d', names{p}, k));
+        ck = f.(sprintf('%sCode_%d', names{p}, k));
+        peak = max(abs(conv(ck, hk)));
+        for j = 1:nCodes
+            if j == k, continue; end
+            cj = f.(sprintf('%sCode_%d', names{p}, j));
+            worst = max(worst, 20*log10(max(abs(conv(cj, hk))) / peak));
+        end
+    end
+    ok = report(sprintf('code agility, %d chips: peak of a different code %.2f dB (limit -%.1f dB)', ...
+                numel(ck), worst, minIsolation(p)), nCodes > 1 && worst < -minIsolation(p)) && ok;
+end
 end
 
 function out = compress_target(cfg, R)

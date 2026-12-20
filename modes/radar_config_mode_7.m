@@ -2,7 +2,7 @@ function cfg = radar_config_mode_7(cfg)
 %RADAR_CONFIG_MODE_7  Settings of radar mode 7 (see "Radar modes" in radar_config.m).
 %
 %   Mode 7 'mode_7': not yet defined for a program; it holds the settings
-%   of mode 1 (LFM, fixed PRF). Edit the values below to define it.
+%   of the original dual LFM profile (fixed PRF). Edit the values below to define it.
 %
 %   cfg = RADAR_CONFIG_MODE_7(cfg) sets everything of this mode in cfg: the
 %   waveforms, transmit times and receive windows of both sub-pulses (each
@@ -67,6 +67,7 @@ cfg.rx.maxRange_m      = 80e3;   % instrumented range [m]: the end of the long-p
 cfg.rx.manualDdc = false;        % true: the DDC record of this mode is set by hand (nDdc, ddcT0_s)
 cfg.rx.nDdc      = [];           % manualDdc: DDC samples per PRI
 cfg.rx.ddcT0_s   = [];           % manualDdc: time of the first DDC sample in the PRI [s] ([] = automatic)
+cfg.rx.clipToRecord = false;  % limit receive windows to the transmitted samples
 
 %% PRF: 'fixed' (pri_s), 'staggered' (PRIs of cfg.files.stagger, with their MTI weights) or
 % 'scan2scan' (one PRF per antenna scan from cfg.files.scan2scan, constant during the scan)
@@ -79,18 +80,7 @@ cfg.prf.staggerSet           = 1;         % staggered PRF: pair in use (one of a
 cfg.ant.availableRpm = [6 12];          % rotation speeds this mode may use [rev/min]
 cfg.ant.rpm          = 6;               % rotation speed in use [rev/min] (one of availableRpm; [] = the first)
 
-%% VBDR stream of this mode (cfg.udp.format = 'vbdr' in radar_config.m)
-% Every PRI is one stream of nPackets UDP packets: packets 1 ... nPackets/2 carry CH1 & CH2
-% (CH1 = main channel, the one the receiver processes; CH2 = J1), packets nPackets/2+1 ...
-% nPackets carry CH3 & CH4 (J2, J3). Every packet = 28-byte label (stream number, packet number,
-% packets per stream, "Loss=<n>") + up to payloadBytes bytes of its half of the stream; a half =
-% 32 uint16 system parameters (64 bytes) + nDdc x (I, Q of its two channels, int16) = 64 + 8*nDdc
-% bytes. The last packet of each half is shorter (no padding). README "VBDR stream".
-cfg.udp.vbdr.payloadBytes = 1400;       % bytes of the half-stream per packet (after the 28-byte label)
-cfg.udp.vbdr.nPackets     = [];         % compute packets per stream from the DDC length and payload size
-                                        % against the DDC record of the mode ([] = computed)
-
-%% Board settings of this mode (VBDR board; PPI tab Controls: Radar Settings)
+%% Simulator board settings for RDDC (TVR has no STC or gain registers)
 % Options of the STC and gain registers of the four channels Main, J1, J2, J3 (addresses
 % 0x29 ... 0x2C and 0x2D ... 0x30): the PPI offers the values 1 ... stcOptions(i) (gainOptions(i))
 % and starts with stc(i) (gain(i)). The receiver only sends them (no change of its processing).

@@ -18,7 +18,8 @@ function info = generate_ddc_files(cfg, nWorkers)
 %   The DDC files are the same as those of run_radar_sim with cfg.io.saveDdc
 %   (I, Q int16 [nDdc x nElements] and hdr), so replay_ddc_udp.m or the C
 %   sender (radar_receiver_<os>/build/radar_stream_send) can send them to the
-%   receiver. No processing after the DDC is done.
+%   receiver. TVR also records real IF samples in hdr.spectrum.
+%   No processing after the DDC is done.
 %
 %   Random numbers: the target RCS of every scan and the clutter map are drawn
 %   first with cfg.sim.seed, as in run_radar_sim (same targets and clutter).
@@ -86,6 +87,9 @@ parfor (j = 1:nPulses, maxWorkers)
     adcData = adc_sample(generate_rx_signal(sys, targets, t, az, clutterIf), sys);
     clip(j) = adc_overload(adcData, sys);
     hdr = pulse_header(sys, sched, k);
+    if strcmp(sys.vbdr.format, 'vbdr')
+        hdr.spectrum = udp_vbdr_spectrum(sys, targets, t, az);
+    end
     if saveRaw
         save_pulse_file(rawFolder, matFormat, hdr, adcData);
     end

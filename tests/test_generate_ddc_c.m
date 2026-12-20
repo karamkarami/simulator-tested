@@ -46,14 +46,15 @@ base.io.outFolder = out;
 
 %% 1) deterministic PRIs
 cases = {'default, 2 MHz', {}
-         '4 MHz, short 165 MHz, long 175 MHz', {'ddc.outputRate_Hz', 4e6; 'wave.short.fc_Hz', 165e6; 'wave.long.fc_Hz', 175e6}
+         '4 MHz, short 165 MHz, long 175 MHz', {'ddc.outputRate_Hz', 4e6; 'rx.manualDdc', false; 'wave.short.fc_Hz', 165e6; 'wave.long.fc_Hz', 175e6}
          'long pulse off', {'wave.long.enable', false}
          'P4 phase codes, mismatch filter (long)', {'wave.short.type', 'phasecode'; 'wave.long.type', 'phasecode'; ...
                                                     'wave.long.compression', 'mismatch'}
+         'mode 1: TVR single pulse', {'modes.active', 1}
          'mode 2: short pulse at 11 us, set receive windows', {'modes.active', 2}
          'codes 2 / 4 (mismatch), stagger pair 3, manual DDC record from 0 us', {'wave.short.codeIndex', 2; ...
              'wave.long.codeIndex', 4; 'prf.mode', 'staggered'; 'prf.staggerSet', 3; 'rx.manualDdc', true; ...
-             'rx.nDdc', 1800; 'rx.ddcT0_s', 0}};
+             'rx.nDdc', 1820; 'rx.ddcT0_s', 0}};
 for k = 1:size(cases, 1)
     c = base;
     for j = 1:size(cases{k, 2}, 1)

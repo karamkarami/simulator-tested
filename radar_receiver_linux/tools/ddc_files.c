@@ -146,6 +146,16 @@ static int scalar(const MatVar *hdr, const char *name, double *v, int count, cha
     return 0;
 }
 
+/* Keep a malformed optional register invalid until playback chooses TVR.
+ * Old IQ-only files may only specify the carrier in Hz. */
+static int tvr_word(const MatVar *field, int fallback, int carrierHz)
+{
+    if (!field) return fallback;
+    if (!field->re || field->im || field->numel != 1) return -1;
+    const double v = carrierHz ? field->re[0] / 1e6 - 150 : field->re[0];
+    return v >= 0 && v <= 65535 && v == floor(v) ? (int)v : -1;
+}
+
 int ddc_load(const char *path, DdcPri *p, char *err, size_t errLen)
 {
     MatFile mf;
@@ -168,9 +178,14 @@ int ddc_load(const char *path, DdcPri *p, char *err, size_t errLen)
     }
 
 #define GET(name, n) if (scalar(hdr, name, v, n, why, sizeof why)) { set_err(err, errLen, "%s: %s", path, why); goto done; }
-    GET("pulseNumber", 1)   p->pulseNumber  = (uint32_t)to_int(v[0], 0, 4294967295.0);
+    GET("pulseNumber", 1)
+    if (!isfinite(v[0]) || v[0] < 0 || floor(v[0]) != v[0]) {
+        set_err(err, errLen, "%s: hdr.pulseNumber must be a nonnegative integer", path);
+        goto done;
+    }
+    p->pulseNumber = (uint32_t)fmod(v[0], 4294967296.0);
     GET("scanNumber", 1)    p->scanNumber   = (uint32_t)to_int(v[0], 0, 4294967295.0);
-    GET("antennaAz_deg", 1) p->az_deg       = (float)v[0];
+    GET("antennaAz_deg", 1) p->az_deg       = v[0];
     GET("staggerIndex", 1)  p->staggerIndex = (uint16_t)to_int(v[0], 0, 65535.0);
     GET("time_s", 1)        p->time_s       = v[0];
     GET("pri_s", 1)         p->pri_s        = v[0];
@@ -201,6 +216,32 @@ int ddc_load(const char *path, DdcPri *p, char *err, size_t errLen)
         }
         p->nSamples = (int)I->rows;
         p->nCh = (int)I->cols;
+    }
+    /* Older recordings have neither TVR system parameters nor a spectrum
+     * channel. Reinitialise optional data even when the DdcPri is reused. */
+    p->codeIndex = 0;
+    p->prtIndex = 0;
+    p->rfIndex = 0;
+    p->nSpectrum = 0;
+    p->prfNumber = (uint16_t)p->pulseNumber;
+    if (vbdr_spectrum_count(p->nSamples)) {
+        const MatVar *fc = mat_field(hdr, "longFc_Hz");
+        if (!fc) fc = mat_field(hdr, "fc_Hz");
+        p->codeIndex = tvr_word(mat_field(hdr, "codeIndex"), 0, 0);
+        p->prtIndex = tvr_word(mat_field(hdr, "prtIndex"), 0, 0);
+        p->rfIndex = tvr_word(mat_field(hdr, "rfIndex"), tvr_word(fc, 25, 1), 0);
+        p->prfNumber = tvr_word(mat_field(hdr, "prfNumber"), p->prfNumber, 0);
+        const MatVar *spec = mat_field(hdr, "spectrum");
+        if (spec && spec->numel) {
+            if (!spec->re || spec->im || (spec->rows != 1 && spec->cols != 1) ||
+                spec->numel != (size_t)vbdr_spectrum_count(p->nSamples))
+                p->nSpectrum = -1;                    /* reject only for TVR playback */
+            else {
+                p->nSpectrum = (int)spec->numel;
+                for (int k = 0; k < p->nSpectrum; k++)
+                    p->spectrum[k] = (int16_t)to_int(spec->re[k], -32768, 32767);
+            }
+        }
     }
     r = 0;
 done:
@@ -256,7 +297,7 @@ int ddc_make_datagrams(const DdcPri *p, int payloadBytes, unsigned char *out, ui
         h = put_u32(h, RDDC_MAGIC);
         h = put_u32(h, p->pulseNumber);
         h = put_u32(h, p->scanNumber);
-        h = put_f32(h, p->az_deg);
+        h = put_f32(h, (float)p->az_deg);
         h = put_u16(h, (uint16_t)i);
         h = put_u16(h, (uint16_t)n);
         h = put_u16(h, (uint16_t)p->nCh);
@@ -281,60 +322,47 @@ int ddc_make_datagrams(const DdcPri *p, int payloadBytes, unsigned char *out, ui
 /* VBDR stream                                                               */
 /* ------------------------------------------------------------------------ */
 
-int ddc_vbdr_count(int nSamples, int payloadBytes, size_t *totalBytes)
+int ddc_vbdr_count(int nSamples, size_t *totalBytes)
 {
-    const size_t half = 64 + 8 * (size_t)nSamples;
-    const int nHalf = (int)((half + (size_t)payloadBytes - 1) / (size_t)payloadBytes);
-    if (totalBytes) *totalBytes = 2 * half + (size_t)(2 * nHalf) * 28;
-    return 2 * nHalf;
+    const int nIF = vbdr_spectrum_count(nSamples);
+    if (totalBytes) *totalBytes = nIF ? 2 * VBDR_HEADER_BYTES + 4u * nSamples + 2u * nIF : 0;
+    return nIF ? 2 : 0;
 }
 
-int ddc_make_vbdr(const DdcPri *p, int payloadBytes, uint32_t loss, unsigned char *out, uint32_t *len)
+int ddc_make_vbdr(const DdcPri *p, unsigned char *out, uint32_t *len)
 {
-    const int nS = p->nSamples;
-    const size_t halfBytes = 64 + 8 * (size_t)nS;
-    const int count = ddc_vbdr_count(nS, payloadBytes, NULL), nHalf = count / 2;
-    unsigned char *half = malloc(halfBytes);
-    if (!half) return 0;
-    char lossTxt[17];
-    memset(lossTxt, 0, sizeof lossTxt);
-    snprintf(lossTxt, sizeof lossTxt, "Loss=%u", (unsigned)loss);
-    double az = fmod((double)p->az_deg, 360.0);
+    const int nIF = vbdr_spectrum_count(p->nSamples);
+    if (!vbdr_ddc_ok(p->nSamples, p->ddcFs_Hz, p->ddcT0_s) || !p->iq || p->nCh < 1 ||
+        (p->nSpectrum && p->nSpectrum != nIF) || p->prtIndex < 0 || p->prtIndex > 3 ||
+        p->prfNumber < 0 || p->prfNumber > 65535 ||
+        !isfinite(p->prevPri_s) || p->prevPri_s < 0 || round(p->prevPri_s * 1e6) > 65535 ||
+        p->codeIndex < 0 || p->codeIndex > 3 || p->rfIndex < 0 || p->rfIndex > 50 || !isfinite(p->az_deg))
+        return 0;
+    double az = fmod(p->az_deg, 360.0);
     if (az < 0) az += 360.0;
-    const long azW = lround(az / 360.0 * 65536.0) % 65536;
-    const long prev = lround(p->prevPri_s * 1e6), cur = lround(p->pri_s * 1e6);
-    int k = 0;
-    for (int h = 0; h < 2; h++) {
-        uint16_t par[32];
-        memset(par, 0, sizeof par);
-        par[0] = (uint16_t)(p->pulseNumber & 0xFFFF);
-        par[1] = (uint16_t)azW;
-        par[3] = 0x5555;
-        par[4] = (uint16_t)(prev < 0 ? 0 : prev > 65535 ? 65535 : prev);
-        par[5] = (uint16_t)(cur < 0 ? 0 : cur > 65535 ? 65535 : cur);
-        unsigned char *q = half;
-        for (int i = 0; i < 32; i++) q = put_u16(q, par[i]);
-        for (int n = 0; n < nS; n++)                      /* CHa I, Q, CHb I, Q (missing channels: 0) */
-            for (int c = 0; c < 2; c++) {
-                const int ch = 2 * h + c;
-                const int16_t I = ch < p->nCh ? p->iq[2 * ((size_t)ch * nS + n)] : 0;
-                const int16_t Q = ch < p->nCh ? p->iq[2 * ((size_t)ch * nS + n) + 1] : 0;
-                q = put_u16(q, (uint16_t)I);
-                q = put_u16(q, (uint16_t)Q);
-            }
-        for (int j = 0; j < nHalf; j++, k++) {
-            const size_t first = (size_t)j * payloadBytes;
-            const size_t n = first + (size_t)payloadBytes <= halfBytes ? (size_t)payloadBytes : halfBytes - first;
-            unsigned char *o = out;
-            o = put_u32(o, p->pulseNumber);
-            o = put_u32(o, (uint32_t)k + 1);
-            o = put_u32(o, (uint32_t)count);
-            memcpy(o, lossTxt, 16);
-            memcpy(o + 16, half + first, n);
-            len[k] = (uint32_t)(28 + n);
-            out += len[k];
+    const uint16_t azWord = (uint16_t)lround(az / 360.0 * 65536.0);
+    const uint16_t prev = (uint16_t)to_int(p->prevPri_s * 1e6, 0, 65535);
+    for (int sub = 0; sub < 2; sub++) {
+        const int n = sub ? nIF : p->nSamples;
+        const int words = sub ? n : 2 * n;
+        len[sub] = VBDR_HEADER_BYTES + 2u * words;
+        memset(out, 0, VBDR_HEADER_BYTES);             /* test and reserved words */
+        vbdr_put32(out, p->pulseNumber);
+        vbdr_put16(out + 8, 1);                        /* CHANNEL_ID */
+        vbdr_put16(out + 10, (uint16_t)sub);
+        vbdr_put16(out + 12, (uint16_t)n);
+        vbdr_put16(out + 14, (uint16_t)len[sub]);
+        vbdr_put16(out + 16, (uint16_t)p->prfNumber);
+        vbdr_put16(out + 18, azWord);
+        vbdr_put16(out + 22, 0x5555);
+        vbdr_put16(out + 24, prev);
+        vbdr_put16(out + 32, (uint16_t)p->codeIndex);
+        vbdr_put16(out + 34, (uint16_t)p->rfIndex);
+        out += VBDR_HEADER_BYTES;
+        for (int i = 0; i < words; i++) {
+            const int16_t value = sub ? (p->nSpectrum ? p->spectrum[i] : 0) : p->iq[i];
+            out = put_u16(out, (uint16_t)value);
         }
     }
-    free(half);
-    return count;
+    return 2;
 }

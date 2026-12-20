@@ -24,6 +24,11 @@ hdr.longDdcIdx     = interval(sys.wave.long);        % (DDC samples, independent
                                                      %  [0 0]: the sub-pulse is switched off)
 hdr.shortFc_Hz     = sys.wave.short.fc_Hz;           % carriers of the sub-pulses (cfg.wave.<pulse>.fc_Hz)
 hdr.longFc_Hz      = sys.wave.long.fc_Hz;
+if strcmp(sys.vbdr.format, 'vbdr')
+    hdr.codeIndex = sys.vbdr.codeIndex;             % zero-based TVR register values for replay
+    hdr.rfIndex   = sys.vbdr.rfIndex;
+    hdr.prtIndex  = sys.vbdr.prtIndex;
+end
 end
 
 function iv = interval(wv)

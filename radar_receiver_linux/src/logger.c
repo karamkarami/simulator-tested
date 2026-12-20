@@ -11,17 +11,18 @@
  *   <folder>/<name>/ddc/ddc_<n>.mat        the DDC output as received: I, Q (int16 [nSamples x
  *                                           nCh]) and hdr, the format of the simulator's DDC files
  *                                           (save_ddc_file.m): the receiver can process them again
- *                                           (radar_stream_send <log>/ddc, replay_ddc_udp.m)
+ *                                           (radar_stream_send <log>/ddc, replay_ddc_udp.m).
+ *                                           TVR also keeps the IF samples in hdr.spectrum.
  *   <folder>/<name>/dbf/dbf_<n>.mat        the beamformer output of every sub-pulse: short, long
  *                                           (complex single [nBeams x nSamples]: the pulse
  *                                           compression input, zero outside the receive window),
  *                                           shortFirstSample, longFirstSample (1-based DDC sample of
  *                                           column 1), hdr
- *   <folder>/<name>/slc/slc_<n>.mat        the sidelobe canceller output (only with the SLC): as the
- *                                           DBF output (short, long, shortFirstSample, longFirstSample)
  *   <folder>/<name>/mf/mf_<n>.mat          the pulse compression output: short, long (complex single
  *                                           [nBeams x nRange]), shortRange_m, longRange_m, hdr (as
  *                                           cfg.io.saveMf of the simulator)
+ *   <folder>/<name>/slc/slc_<n>.mat        the sidelobe canceller output (only with the SLC): same
+ *                                           dimensions and range axes as the pulse compression output
  *   <folder>/<name>/doppler/doppler_<n>.mat the range-Doppler maps of the CPI updates of the PRI:
  *                                           short, long (single [nBeams x nRange x nfft], after the
  *                                           noise-gain equalisation), f_Hz, shortV_mps, longV_mps,
@@ -80,6 +81,8 @@ typedef struct Job {
     /* DDC */
     int      nSamples, nCh;
     int16_t *iq;
+    int      nSpectrum;
+    double   prevPri_s, codeIndex, rfIndex, prfNumber;
     /* DBF, MF of both sub-pulses */
     CBlock   dbf[N_PULSES], mf[N_PULSES], slc[N_PULSES];
     /* Doppler maps [nfft][nBeams][nRange] */
@@ -136,16 +139,29 @@ static void job_free(Job *j)
 /* Writer thread                                                            */
 /* ------------------------------------------------------------------------ */
 
-static void write_hdr(MatWriter *w, const Job *j)
+static void write_hdr(MatWriter *w, const Job *j, int ddc)
 {
-    static const char *const names[10] = { "pulseNumber", "scanNumber", "time_s", "antennaAz_deg", "pri_s",
-                                            "staggerIndex", "ddcFs_Hz", "ddcT0_s", "shortDdcIdx", "longDdcIdx" };
-    const double pn = j->pulseNumber, sn = j->scanNumber, t = j->time_s, az = j->az_deg, pri = j->pri_s;
-    const double st = j->staggerIndex, fs = j->ddcFs_Hz, t0 = j->ddcT0_s;
+    MatStruct *hdr = mat_struct_new();
     const double si[2] = { j->shortIdx[0], j->shortIdx[1] }, li[2] = { j->longIdx[0], j->longIdx[1] };
-    const double *const v[10] = { &pn, &sn, &t, &az, &pri, &st, &fs, &t0, si, li };
-    const int n[10] = { 1, 1, 1, 1, 1, 1, 1, 1, 2, 2 };
-    mat_write_struct(w, "hdr", 10, names, v, n);
+    mat_struct_scalar(hdr, "pulseNumber", j->pulseNumber);
+    mat_struct_scalar(hdr, "scanNumber", j->scanNumber);
+    mat_struct_scalar(hdr, "time_s", j->time_s);
+    mat_struct_scalar(hdr, "antennaAz_deg", j->az_deg);
+    mat_struct_scalar(hdr, "pri_s", j->pri_s);
+    mat_struct_scalar(hdr, "staggerIndex", j->staggerIndex);
+    mat_struct_scalar(hdr, "ddcFs_Hz", j->ddcFs_Hz);
+    mat_struct_scalar(hdr, "ddcT0_s", j->ddcT0_s);
+    mat_struct_double(hdr, "shortDdcIdx", si, 1, 2);
+    mat_struct_double(hdr, "longDdcIdx", li, 1, 2);
+    if (ddc && j->nSpectrum) {
+        const int16_t *spectrum = j->iq + 2 * (size_t)j->nSamples * j->nCh;
+        mat_struct_scalar(hdr, "prevPri_s", j->prevPri_s);
+        mat_struct_scalar(hdr, "codeIndex", j->codeIndex);
+        mat_struct_scalar(hdr, "rfIndex", j->rfIndex);
+        mat_struct_scalar(hdr, "prfNumber", j->prfNumber);
+        mat_struct_int16(hdr, "spectrum", spectrum, (size_t)j->nSpectrum, 1);
+    }
+    mat_write_tree(w, "hdr", hdr);
 }
 
 static const char *const g_pulseName[N_PULSES] = { "short", "long" };
@@ -162,14 +178,14 @@ static int finish(Logger *L, MatWriter *w, const char *path)
     if (!w) {
         mutex_lock(&L->lock);
         L->errors++;
-        snprintf(L->lastError, sizeof L->lastError, "cannot create %s", path);
+        snprintf(L->lastError, sizeof L->lastError, "cannot create %.240s", path);
         mutex_unlock(&L->lock);
         return 0;
     }
     if (mat_write_close(w) != 0) {
         mutex_lock(&L->lock);
         L->errors++;
-        snprintf(L->lastError, sizeof L->lastError, "cannot write %s (disk full?)", path);
+        snprintf(L->lastError, sizeof L->lastError, "cannot write %.225s (disk full?)", path);
         mutex_unlock(&L->lock);
         return 0;
     }
@@ -193,7 +209,7 @@ static void write_job(Logger *L, const Job *j)
             mat_write_int16(w, "Q", Q, (size_t)j->nSamples, (size_t)j->nCh);
             free(I);
             free(Q);
-            write_hdr(w, j);
+            write_hdr(w, j, 1);
         }
         files += finish(L, w, path);
     }
@@ -218,7 +234,7 @@ static void write_job(Logger *L, const Job *j)
                 free(re);
                 free(im);
                 char nm[40];
-                if (kind != 1) {                             /* DBF, SLC: the DDC samples */
+                if (kind == 0) {                             /* DBF: the DDC samples */
                     const double first = c->first + 1;
                     snprintf(nm, sizeof nm, "%sFirstSample", g_pulseName[p]);
                     mat_write_double(w, nm, &first, 1, 1);
@@ -227,7 +243,7 @@ static void write_job(Logger *L, const Job *j)
                     mat_write_double(w, nm, cfg->pulse[p].range_m, 1, (size_t)cfg->pulse[p].nRange);
                 }
             }
-            write_hdr(w, j);
+            write_hdr(w, j, 0);
         }
         files += finish(L, w, path);
     }
@@ -263,7 +279,7 @@ static void write_job(Logger *L, const Job *j)
                 free(v);
             }
             if (nfft == cfg->nfft) mat_write_double(w, "f_Hz", cfg->dopFreq_Hz, 1, (size_t)nfft);
-            write_hdr(w, j);
+            write_hdr(w, j, 0);
         }
         files += finish(L, w, path);
     }
@@ -283,7 +299,7 @@ static void write_job(Logger *L, const Job *j)
             }
             mat_write_char(w, "columns", "pulse (1 short, 2 long), pulseNumber, time_s, az_deg, range_m, el_deg, "
                                          "vr_mps, snr_dB, power, beam, rangeCell, dopplerBin, hits");
-            write_hdr(w, j);
+            write_hdr(w, j, 0);
         }
         files += finish(L, w, path);
     }
@@ -519,12 +535,22 @@ void logger_begin_pri(Logger *L, const PriData *pri)
     j->mask = L->mask;
     if ((L->mask & LOG_DDC) && pri->iq) {                /* as received: every channel */
         const size_t n = 2 * (size_t)pri->nSamples * pri->nCh;
-        j->iq = malloc(sizeof(int16_t) * (n ? n : 1));
+        const size_t nIf = pri->format == UDP_FORMAT_VBDR && pri->spectrum && pri->nSpectrum > 0
+                         ? (size_t)pri->nSpectrum : 0;
+        j->iq = malloc(sizeof(int16_t) * (n + nIf));
         if (j->iq) {
             memcpy(j->iq, pri->iq, sizeof(int16_t) * n);
             j->nSamples = pri->nSamples;
             j->nCh = pri->nCh;
-            j->bytes += sizeof(int16_t) * n;
+            j->bytes += sizeof(int16_t) * (n + nIf);
+            if (nIf) {
+                j->nSpectrum = pri->nSpectrum;
+                j->prevPri_s = pri->prevPrt_s;
+                j->codeIndex = pri->codeIndex;
+                j->rfIndex = pri->rfIndex;
+                j->prfNumber = pri->prfNumber;
+                memcpy(j->iq + n, pri->spectrum, sizeof(int16_t) * nIf);
+            }
         }
     }
     L->cur = j;
@@ -551,7 +577,7 @@ void logger_block(Logger *L, const BlockOutput *o)
     if (o->kind != LOG_DBF && o->kind != LOG_SLC && o->kind != LOG_MF) return;
     if (!(L->mask & o->kind)) return;
     CBlock *c = o->kind == LOG_DBF ? &j->dbf[o->pulse] : o->kind == LOG_SLC ? &j->slc[o->pulse] : &j->mf[o->pulse];
-    const int n = o->kind == LOG_MF ? o->nRange : o->nSamples;
+    const int n = o->kind == LOG_DBF ? o->nSamples : o->nRange;
     const size_t m = (size_t)o->nBeams * n;
     float *re = realloc(c->re, sizeof(float) * (m ? m : 1)), *im = re ? realloc(c->im, sizeof(float) * (m ? m : 1)) : NULL;
     if (re) c->re = re;

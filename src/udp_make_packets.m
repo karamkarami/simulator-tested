@@ -1,4 +1,4 @@
-function packets = udp_make_packets(hdr, I, Q, payloadBytes, vbdr, loss)
+function packets = udp_make_packets(hdr, I, Q, payloadBytes, vbdr)
 %UDP_MAKE_PACKETS  Split the DDC output of one PRI into UDP datagrams.
 %   packets = UDP_MAKE_PACKETS(hdr, I, Q, payloadBytes) returns a cell array
 %   of uint8 row vectors, one per datagram, in the format 'rddc': a 64-byte header + up to
@@ -17,12 +17,10 @@ function packets = udp_make_packets(hdr, I, Q, payloadBytes, vbdr, loss)
 %     bytes 48-63  uint32  short pulse first/last DDC sample, long pulse first/last DDC sample (1-based)
 %   Payload: int16 pairs (I, Q), channel after channel (column-major order).
 %
-%   packets = UDP_MAKE_PACKETS(hdr, I, Q, [], vbdr, loss) gives the stream of the VBDR board
-%   (vbdr = sys.vbdr of setup_radar.m with format 'vbdr', or a struct with payloadBytes and
-%   nPackets; loss = packets lost by the sender so far, default 0): see udp_make_vbdr.m.
+%   packets = UDP_MAKE_PACKETS(hdr, I, Q, [], sys.vbdr) makes the two
+%   datagrams of a TVR frame when sys.vbdr.format = 'vbdr' (udp_make_vbdr.m).
 if nargin >= 5 && ~isempty(vbdr) && (~isfield(vbdr, 'format') || strcmp(vbdr.format, 'vbdr'))
-    if nargin < 6 || isempty(loss), loss = 0; end
-    packets = udp_make_vbdr(hdr, I, Q, vbdr, loss);
+    packets = udp_make_vbdr(hdr, I, Q, vbdr);
     return
 end
 iq = [reshape(int16(I), 1, []); reshape(int16(Q), 1, [])];

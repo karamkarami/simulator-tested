@@ -2,17 +2,17 @@ function stats = replay_ddc_udp(folder, varargin)
 %REPLAY_DDC_UDP  Send recorded DDC output files over UDP with the original PRI timing.
 %
 %   REPLAY_DDC_UDP() sends the files ddc_<n>.mat of cfg.io.ddcFolder (written
-%   by run_radar_sim with cfg.io.saveDdc = true) to cfg.udp.host:cfg.udp.port
-%   of radar_config.m.
+%   by run_radar_sim with cfg.io.saveDdc = true) to the UDP destination
+%   of the selected format in radar_config.m.
 %   REPLAY_DDC_UDP(folder, name, value, ...) sends the files of another folder
 %   and/or changes options:
-%     'host', 'port', 'payloadBytes'  destination and DDC bytes per datagram
-%                       (default: cfg.udp of radar_config.m)
-%     'format'   cfg.udp.format  'rddc' or 'vbdr' (the stream of the VBDR board: the first 4
-%                       channels, cfg.udp.vbdr.payloadBytes of the active mode per packet;
-%                       the replay then also answers the board commands on cfg.board.port,
-%                       printed on the console; README "VBDR stream and board control")
-%     'vbdrPayloadBytes'  bytes per VBDR packet (default: cfg.udp.vbdr.payloadBytes)
+%     'host', 'port'   destination (cfg.udp.host, cfg.udp.port for RDDC
+%                       or cfg.udp.vbdr.port for TVR)
+%     'payloadBytes'    DDC bytes per RDDC datagram (cfg.udp.payloadBytes)
+%     'format'   cfg.udp.format  'rddc' or 'vbdr'. TVR sends element 1 and
+%                       hdr.spectrum in separate datagrams. IQ-only files
+%                       use zeros for the missing IF signal. Each record
+%                       selects mode 0 or 1 by the number of I/Q samples.
 %     'board'    true   VBDR: answer the board commands
 %     'speed'    1      replay speed (2 = twice as fast, 0.5 = half as fast)
 %     'spread'   0      the datagrams of a PRI are sent evenly over this fraction
@@ -42,12 +42,11 @@ function stats = replay_ddc_udp(folder, varargin)
 %   microseconds of its time when the computer is fast enough. Reading the
 %   files never delays a PRI: it is done only while the next datagram is not
 %   yet due. Keep in mind:
-%   * One PRI of the default radar (48 elements) is 342 kB, i.e. 2.7 Gbit/s
-%     at a 1 ms PRI: this needs localhost or 10 Gbit Ethernet.
-%   * Every datagram costs a fixed time in MATLAB (tens of microseconds). With
-%     1400-byte payloads a PRI is 245 datagrams, too many for 1 ms; use
-%     'payloadBytes' 65400 (6 datagrams; the network stack fragments them;
-%     the C receiver accepts any payload size).
+%   * RDDC with 48 elements in mode 0 sends about 372 kB of I/Q per PRI,
+%     over 2.5 Gbit/s. Use localhost or 10 Gbit Ethernet and consider
+%     'payloadBytes' 65400 to send only six datagrams per PRI.
+%   * TVR datagrams are fixed in size. The network must support IP
+%     fragmentation or a sufficiently large MTU (up to 8964 payload bytes).
 %   * Reading a file can take longer than one PRI; preload the files
 %     ('preloadMB') when the idle time is too short to read them.
 %   stats.late_s shows whether the timing was kept. For exact real-time
@@ -65,8 +64,8 @@ root = fileparts(mfilename('fullpath'));
 addpath(root, fullfile(root, 'src'));
 cfg = radar_config();
 if nargin < 1 || isempty(folder), folder = cfg.io.ddcFolder; end
-opt = struct('host', cfg.udp.host, 'port', cfg.udp.port, 'payloadBytes', cfg.udp.payloadBytes, ...
-             'format', cfg.udp.format, 'vbdrPayloadBytes', cfg.udp.vbdr.payloadBytes, 'board', true, ...
+opt = struct('host', cfg.udp.host, 'port', [], 'payloadBytes', cfg.udp.payloadBytes, ...
+             'format', cfg.udp.format, 'board', true, ...
              'speed', 1, 'spread', 0, 'keepGaps', true, 'catchUp', false, 'preloadMB', 2048, 'verbose', true);
 for i = 1:2:numel(varargin)
     if ~isfield(opt, varargin{i}), error('replay_ddc_udp: unknown option ''%s''', varargin{i}); end
@@ -86,15 +85,28 @@ nPri = numel(names);
 opt.format = lower(opt.format);
 if ~any(strcmp(opt.format, {'rddc', 'vbdr'})), error('replay_ddc_udp: ''format'' must be ''rddc'' or ''vbdr'''); end
 vbdr = [];
+modes = [];
 if strcmp(opt.format, 'vbdr')
-    vbdr = struct('format', 'vbdr', 'payloadBytes', opt.vbdrPayloadBytes, 'nPackets', []);
+    if isempty(opt.port), opt.port = cfg.udp.vbdr.port; end
+    % Only the initial board registers use the first recording. Each file
+    % selects its own TVR layout and register values in prepare_pri.
+    first = load(names{1}, 'I', 'hdr');
+    modes = [udp_vbdr_layout(0), udp_vbdr_layout(1)];
+    vbdr = recorded_settings(modes, first);
+    vbdr.operationMode = cfg.board.operationMode;
+    if opt.verbose && (~isfield(first.hdr, 'spectrum') || isempty(first.hdr.spectrum))
+        fprintf('TVR: no IF samples in the first recording. Missing spectra will be sent as zeros.\n');
+    end
+    clear first
+elseif isempty(opt.port)
+    opt.port = cfg.udp.port;
 end
 u = udp_sender_open(struct('host', opt.host, 'port', opt.port, 'payloadBytes', opt.payloadBytes, ...
                            'format', opt.format), vbdr);
 closer = onCleanup(@() udp_sender_close(u));         % also on Ctrl+C or error
 board = [];                                          % VBDR: answer the board commands
 if ~isempty(vbdr) && opt.board
-    board = board_sim_open(cfg, setup_radar(cfg), opt.verbose);
+    board = board_sim_open(cfg, struct('vbdr', vbdr), opt.verbose);
     closeBoard = onCleanup(@() board_sim_close(board)); %#ok<NASGU>
 end
 
@@ -104,7 +116,7 @@ nReady = max(1, sum(fileMB <= opt.preloadMB));
 prepTime = 0;                                        % (pessimistic) time to prepare one PRI [s]
 for k = 1:nReady
     t1 = tic;
-    pri{k} = prepare_pri(names{k}, opt.payloadBytes, vbdr);
+    pri{k} = prepare_pri(names{k}, opt.payloadBytes, modes);
     prepTime = max(prepTime, toc(t1));
 end
 if opt.verbose
@@ -123,7 +135,7 @@ tNextPrint = 5;
 prev = [];
 for k = 1:nPri
     if k > nReady                                    % not prepared in time: read it now
-        pri{k} = prepare_pri(names{k}, opt.payloadBytes, vbdr);
+        pri{k} = prepare_pri(names{k}, opt.payloadBytes, modes);
         nReady = k;
         nRead = nRead + 1;
     end
@@ -147,12 +159,9 @@ for k = 1:nPri
         % use the time until tSend to read the next files
         while nReady < nPri && tSend - toc(clk) > prepTime + 1e-3
             t1 = toc(clk);
-            pri{nReady+1} = prepare_pri(names{nReady+1}, opt.payloadBytes, vbdr);
+            pri{nReady+1} = prepare_pri(names{nReady+1}, opt.payloadBytes, modes);
             nReady = nReady + 1;
             prepTime = max(0.95*prepTime, toc(clk) - t1);
-        end
-        if ~isempty(board) && tSend - toc(clk) > 2e-3
-            board = board_sim_poll(board);           % commands of the receiver (idle time only)
         end
         wait_until(clk, tSend, spin_s);
         if j == 1
@@ -166,6 +175,7 @@ for k = 1:nPri
         nBytes = nBytes + numel(p.packets{j});
     end
     nDatagrams = nDatagrams + nPkt;
+    if ~isempty(board), board = board_sim_poll(board); end   % even with the 1185 us PRI
 
     if opt.verbose && toc(clk) > tNextPrint
         fprintf('  PRI %d of %d (pulse %d), max delay so far %.3f ms\n', k, nPri, p.pulseNumber, 1e3*max(late(1:k)));
@@ -189,19 +199,49 @@ if opt.verbose
              'max delay %.3f ms, median %.1f us\n'], nPri, nDatagrams, nBytes/2^20, runTime, stats.nLate, ...
             1e3*stats.maxLate_s, 1e6*median(late));
     if stats.nLate > 0
-        fprintf(['  To keep the PRI timing: fewer datagrams per PRI (''payloadBytes''), a larger ''preloadMB'', ', ...
-                 'or a lower ''speed''\n']);
+        fprintf('  To keep the PRI timing: use a larger ''preloadMB'' or a lower ''speed''.\n');
     end
 end
 end
 
-function p = prepare_pri(fileName, payloadBytes, vbdr)
+function p = prepare_pri(fileName, payloadBytes, modes)
 % Read one DDC file and split it into the datagrams of the live stream.
 s = load(fileName);
+vbdr = [];
+if ~isempty(modes), vbdr = recorded_settings(modes, s); end
 p.packets     = udp_make_packets(s.hdr, s.I, s.Q, payloadBytes, vbdr);
 p.time_s      = s.hdr.time_s;
 p.pri_s       = s.hdr.pri_s;
 p.pulseNumber = s.hdr.pulseNumber;
+end
+
+function v = recorded_settings(modes, s)
+% Infer the layout before checking its timing and optional IF data.
+v = modes([modes.nDdc] == size(s.I, 1));
+if isempty(v)
+    error('replay_ddc_udp: TVR needs %d or %d I/Q samples per frame.', modes(1).nDdc, modes(2).nDdc);
+end
+v.format = 'vbdr';
+hdr = s.hdr;
+% Reject invalid scheduling fields before an infinite send time can
+% reach wait_until. The previous PRT can be zero, the current PRI cannot.
+if ~isnumeric(hdr.time_s) || ~isscalar(hdr.time_s) || ~isreal(hdr.time_s) || ~isfinite(hdr.time_s) || ...
+        ~isnumeric(hdr.pri_s) || ~isscalar(hdr.pri_s) || ~isreal(hdr.pri_s) || ~isfinite(hdr.pri_s) || hdr.pri_s <= 0
+    error('replay_ddc_udp: TVR needs a finite start time and a positive finite PRI.');
+end
+% TVR register values in the recording. Defaults for older IQ-only files.
+v.codeIndex = 0;
+v.rfIndex = 25;
+v.prtIndex = 0;
+if isfield(hdr, 'codeIndex'), v.codeIndex = hdr.codeIndex; end
+if isfield(hdr, 'prtIndex'), v.prtIndex = hdr.prtIndex; end
+if isfield(hdr, 'rfIndex')
+    v.rfIndex = hdr.rfIndex;
+elseif isfield(hdr, 'longFc_Hz')
+    v.rfIndex = hdr.longFc_Hz/1e6 - 150;
+elseif isfield(hdr, 'fc_Hz')
+    v.rfIndex = hdr.fc_Hz/1e6 - 150;
+end
 end
 
 function wait_until(clk, t, spin_s)

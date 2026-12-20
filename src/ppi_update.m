@@ -6,9 +6,9 @@ function [sys, want] = ppi_update(ppi, sys, az_deg, t_s, scan, plots, dets, trac
 %   ppi_callbacks.m (filters, zoom, data tips) can redraw it at any time.
 %   dets are the CFAR detections before the plot extractor (rows of
 %   detection_log_init.m), tracks the current tracks (track_report.m) and
-%   timing_us the mean time per PRI of DBF, matched filter, MTI, Doppler,
+%   timing_us the mean time per PRI of DBF, pulse compression, MTI, Doppler,
 %   detection, peak interpolation, plot extractor, tracking, console output
-%   and display [us]
+%   and display [us], followed by SLC when enabled (entry 11),
 %   over the last timingPris PRIs ([] = the whole run), video the raw data map
 %   (ppi_video_add.m, ppi_video_add_row.m; [] = the one stored), rd the
 %   range-Doppler map of the selected beam (ppi_rd_map.m; [] = the one stored)

@@ -278,6 +278,104 @@ static void check_pri(const DdcPri *p, uint32_t pulse, double time_s)
     CHECK(bad == 0);
 }
 
+/* Cover the two TVR layouts from wire bytes through the receiver. Use a
+ * second I/Q element to catch accidental interleaving into the real IF. */
+static void test_tvr(void)
+{
+    size_t bytes;
+    CHECK(ddc_vbdr_count(1940, &bytes) == 0 && bytes == 0);
+    for (int single = 0; single <= 1; single++) {
+        DdcPri p = { 0 };
+        p.nSamples = single ? 2221 : 1939;
+        p.nCh = 2;
+        p.nSpectrum = single ? 600 : 1200;
+        p.ddcFs_Hz = 2e6f;
+        p.ddcT0_s = single ? -42.75e-6f : -62.75e-6f;
+        p.pulseNumber = 0x87654321;
+        p.prfNumber = 0x1234;
+        p.az_deg = -90;
+        p.prevPri_s = 1185e-6;
+        p.codeIndex = 3;
+        p.rfIndex = 28;
+        p.iq = calloc((size_t)4 * p.nSamples, sizeof(int16_t));
+        CHECK(ddc_vbdr_count(p.nSamples, &bytes) == 2);
+        unsigned char *data = malloc(bytes);
+        CHECK(data && p.iq);
+        if (!data || !p.iq) { free(data); ddc_free(&p); return; }
+        for (int i = 0; i < p.nSamples; i++) {
+            p.iq[2 * i] = (int16_t)(-32768 + i);
+            p.iq[2 * i + 1] = (int16_t)(32767 - i);
+        }
+        for (int i = 0; i < p.nSpectrum; i++) p.spectrum[i] = (int16_t)(-257 + i);
+        uint32_t len[2] = { 0 };
+        CHECK(ddc_make_vbdr(&p, data, len) == 2);
+        CHECK(len[0] == (single ? 8964u : 7836u) && len[1] == (single ? 1280u : 2480u));
+        CHECK(bytes == len[0] + len[1]);
+        const unsigned char expected[80] = {
+            0x21,0x43,0x65,0x87, 0,0,0,0, 1,0,0,0, 0,0,0,0,
+            0x34,0x12,0,0xc0, 0,0,0x55,0x55, 0xa1,4,0,0, 0,0,0,0, 3,0,28,0
+        };
+        FILE *f = fopen(RECORD_FILE, "wb");
+        CHECK(f != NULL);
+        if (!f) { free(data); ddc_free(&p); return; }
+        for (int i = 1; i >= 0; i--) {
+            const unsigned char *d = data + (i ? len[0] : 0);
+            unsigned char hdr[80];
+            memcpy(hdr, expected, sizeof hdr);
+            const int n = i ? p.nSpectrum : p.nSamples;
+            hdr[10] = (unsigned char)i;
+            hdr[12] = (unsigned char)n;
+            hdr[13] = (unsigned char)(n >> 8);
+            hdr[14] = (unsigned char)len[i];
+            hdr[15] = (unsigned char)(len[i] >> 8);
+            CHECK(memcmp(d, hdr, sizeof hdr) == 0);
+            const unsigned char l4[4] = { hdr[14], hdr[15], 0, 0 };
+            fwrite(l4, 1, 4, f);
+            fwrite(d, 1, len[i], f);
+        }
+        fclose(f);
+        CHECK(data[80] == 0 && data[81] == 128 && data[82] == 255 && data[83] == 127);
+        CHECK(data[len[0] + 80] == 255 && data[len[0] + 81] == 254);
+        char err[512];
+        UdpInput *in = udp_input_open(0, NULL, RECORD_FILE, err, sizeof err);
+        CHECK(in != NULL);
+        if (in) {
+            PriData pri = { 0 };
+            udp_input_set_format(in, UDP_FORMAT_VBDR);
+            CHECK(udp_input_next(in, &pri, 0) == 1);
+            CHECK(pri.nSamples == p.nSamples && pri.nCh == 1 && pri.pulseNumber == p.pulseNumber);
+            CHECK(pri.prfNumber == p.prfNumber);
+            CHECK(pri.iq && memcmp(pri.iq, p.iq, 4u * p.nSamples) == 0);
+            CHECK(pri.nSpectrum == p.nSpectrum && pri.spectrum &&
+                  memcmp(pri.spectrum, p.spectrum, 2u * p.nSpectrum) == 0);
+            CHECK(udp_input_next(in, &pri, 0) == -1);
+            pri_data_free(&pri);
+            udp_input_close(in);
+        }
+        p.nSpectrum--;
+        CHECK(ddc_make_vbdr(&p, data, len) == 0);
+        p.nSpectrum = 0;
+        CHECK(ddc_make_vbdr(&p, data, len) == 2);
+        for (size_t k = len[0] + 80; k < bytes; k++) CHECK(data[k] == 0);
+        p.codeIndex = 4;
+        CHECK(ddc_make_vbdr(&p, data, len) == 0);
+        p.codeIndex = 0;
+        p.prfNumber = 65536;
+        CHECK(ddc_make_vbdr(&p, data, len) == 0);
+        p.prfNumber = 0;
+        p.prevPri_s = 65536e-6;
+        CHECK(ddc_make_vbdr(&p, data, len) == 0);
+        p.prevPri_s = -1e-6;
+        CHECK(ddc_make_vbdr(&p, data, len) == 0);
+        p.prevPri_s = 0;                            /* startup */
+        CHECK(ddc_make_vbdr(&p, data, len) == 2);
+        p.ddcT0_s = 0;
+        CHECK(ddc_make_vbdr(&p, data, len) == 0);
+        free(data);
+        ddc_free(&p);
+    }
+}
+
 static void test_files(void)
 {
     char err[512];
@@ -440,14 +538,44 @@ static void log_block(void *u, const BlockOutput *o) { logger_block(((LogSink *)
 static void log_dets(void *u, int pulse, const Detection *d, int n) { (void)pulse; logger_detections(((LogSink *)u)->log, d, n); ((LogSink *)u)->nDet += n; }
 static void log_plot(void *u, const Detection *p) { logger_plot(((LogSink *)u)->log, p); ((LogSink *)u)->nPlot++; }
 
-static int count_files(const char *folder, const char *prefix)
+static int count_ddc_files(const char *folder)
 {
     char **paths;
     char err[256];
-    (void)prefix;
     const int n = ddc_list_files(folder, &paths, err, sizeof err);   /* (lists ddc_*.mat only) */
     if (n > 0) ddc_free_list(paths, n);
     return n;
+}
+
+/* A TVR DDC log can be sent again without losing the IF channel or the
+ * zero-based RF/code settings. The input slot is reused after logger_end_pri. */
+static void test_tvr_log(const RadarConfig *cfg)
+{
+    char err[512];
+    Logger *log = logger_start("test_log_dir", "tvr", LOG_DDC, cfg, NULL, err, sizeof err);
+    CHECK(log != NULL);
+    if (!log) return;
+    int16_t iq[2 * 1939] = { -321, 407 }, spec[1200] = { -32768, 32767 };
+    PriData d = {0};
+    d.format = UDP_FORMAT_VBDR;
+    d.nSamples = 1939; d.nCh = 1; d.iq = iq;
+    d.nSpectrum = 1200; d.spectrum = spec;
+    d.ddcFs_Hz = 2e6f; d.ddcT0_s = -62.75e-6f;
+    d.pulseNumber = 1; d.prevPrt_s = 1185e-6; d.codeIndex = 3; d.rfIndex = 28;
+    d.prfNumber = 65535;
+    logger_begin_pri(log, &d);
+    logger_end_pri(log);
+    iq[0] = spec[0] = 0;
+    LoggerStats stats;
+    logger_stop(log, &stats);
+    CHECK(stats.files == 1 && stats.errors == 0);
+    DdcPri p = {0};
+    CHECK(ddc_load("test_log_dir/tvr/ddc/ddc_0000001.mat", &p, err, sizeof err) == 0);
+    CHECK(p.nSamples == 1939 && p.nCh == 1 && p.iq && p.iq[0] == -321 && p.iq[1] == 407);
+    CHECK(p.nSpectrum == 1200 && p.spectrum[0] == -32768 && p.spectrum[1] == 32767);
+    CHECK(p.codeIndex == 3 && p.rfIndex == 28 && fabs(p.prevPri_s - 1185e-6) < 1e-12);
+    CHECK(p.prfNumber == 65535);
+    ddc_free(&p);
 }
 
 static void test_log(const char *configPath)
@@ -459,9 +587,15 @@ static void test_log(const char *configPath)
     CHECK(proc != NULL);
     if (!proc) return;
     make_dir("test_log_dir");
+    test_tvr_log(&cfg);
     const int mask = LOG_DDC | LOG_DBF | LOG_MF | LOG_DOPPLER | LOG_DETECTION;
     LogSink sink = { NULL, 0, 0 };
-    sink.log = logger_start("test_log_dir", "run", mask, &cfg, NULL, err, sizeof err);
+    /* A different CPI length can leave extra DDC files from an earlier build. */
+    const int nPri = cfg.cpiLength + 2;
+    char run[32], dir[80], path[256];
+    snprintf(run, sizeof run, "run_%d", nPri);
+    snprintf(dir, sizeof dir, "test_log_dir/%s", run);
+    sink.log = logger_start("test_log_dir", run, mask, &cfg, NULL, err, sizeof err);
     CHECK(sink.log != NULL);
     if (!sink.log) { printf("logger_start: %s\n", err); processor_destroy(proc); radar_config_free(&cfg); return; }
     processor_set_log(proc, mask);
@@ -476,7 +610,6 @@ static void test_log(const char *configPath)
         if (cfg.pulse[i].enable) { idx[0] = (uint32_t)cfg.pulse[i].rxFirst + 1; idx[1] = (uint32_t)(cfg.pulse[i].rxFirst + cfg.pulse[i].rxCount); }
     }
     pri.iq = malloc(sizeof(int16_t) * 2 * (size_t)cfg.nCh * cfg.nDdc);
-    const int nPri = cfg.cpiLength + 2;
     unsigned seed = 7;
     for (int k = 0; k < nPri; k++) {
         pri.pulseNumber = 500 + k;
@@ -503,11 +636,11 @@ static void test_log(const char *configPath)
            (unsigned long long)st.errors, (unsigned long long)expFiles);
     CHECK(st.pris == (uint64_t)nPri && st.files == expFiles && st.dropped == 0 && st.errors == 0);
     /* the DDC files: as received, readable by the replay (ddc_files.c) */
-    CHECK(count_files("test_log_dir/run/ddc", "ddc") == nPri);
+    snprintf(path, sizeof path, "%s/ddc", dir);
+    CHECK(count_ddc_files(path) == nPri);
     DdcPri p;
     memset(&p, 0, sizeof p);
-    char path[256];
-    snprintf(path, sizeof path, "test_log_dir/run/ddc/ddc_%07u.mat", (unsigned)(500 + nPri - 1));
+    snprintf(path, sizeof path, "%s/ddc/ddc_%07u.mat", dir, (unsigned)(500 + nPri - 1));
     CHECK(ddc_load(path, &p, err, sizeof err) == 0);
     CHECK(p.nCh == cfg.nCh && p.nSamples == cfg.nDdc && p.pulseNumber == (uint32_t)(500 + nPri - 1));
     CHECK(p.nSamples > 0 && memcmp(p.iq, pri.iq, sizeof(int16_t) * 2 * (size_t)cfg.nCh * cfg.nDdc) == 0);
@@ -518,36 +651,38 @@ static void test_log(const char *configPath)
     const char *pn = tp == PULSE_LONG ? "long" : "short";
     const PulseConfig *pc = &cfg.pulse[tp];
     MatFile m;
-    snprintf(path, sizeof path, "test_log_dir/run/dbf/dbf_%07u.mat", 500u);
+    snprintf(path, sizeof path, "%s/dbf/dbf_%07u.mat", dir, 500u);
     CHECK(mat_load(path, &m, err, sizeof err) == 0);
     const MatVar *v = mat_get(&m, pn);
     CHECK(v && v->im && (int)v->rows == cfg.nBeams && (int)v->cols == pc->ddcCount && mat_get(&m, "hdr"));
     mat_free(&m);
-    snprintf(path, sizeof path, "test_log_dir/run/mf/mf_%07u.mat", 500u);
+    snprintf(path, sizeof path, "%s/mf/mf_%07u.mat", dir, 500u);
     CHECK(mat_load(path, &m, err, sizeof err) == 0);
     v = mat_get(&m, pn);
     CHECK(v && v->im && (int)v->rows == cfg.nBeams && (int)v->cols == pc->nRange);
     v = mat_get(&m, tp == PULSE_LONG ? "longRange_m" : "shortRange_m");
     CHECK(v && (int)v->numel == pc->nRange && fabs(v->re[0] - pc->range_m[0]) < 1e-9);
     mat_free(&m);
-    snprintf(path, sizeof path, "test_log_dir/run/doppler/doppler_%07u.mat", (unsigned)(500 + nPri - 1));
+    snprintf(path, sizeof path, "%s/doppler/doppler_%07u.mat", dir, (unsigned)(500 + nPri - 1));
     CHECK(mat_load(path, &m, err, sizeof err) == 0);
     v = mat_get(&m, pn);
     CHECK(v && !v->im && (int)v->rows == cfg.nBeams && (int)v->cols == pc->nRange * cfg.nfft);
     v = mat_get(&m, "f_Hz");
     CHECK(v && (int)v->numel == cfg.nfft);
     mat_free(&m);
-    snprintf(path, sizeof path, "test_log_dir/run/detection/detection_%07u.mat", (unsigned)(500 + nPri - 1));
+    snprintf(path, sizeof path, "%s/detection/detection_%07u.mat", dir, (unsigned)(500 + nPri - 1));
     CHECK(mat_load(path, &m, err, sizeof err) == 0);
     v = mat_get(&m, "dets");
     CHECK(v && v->cols == 13 && mat_get(&m, "plots") && mat_get(&m, "columns"));
     mat_free(&m);
     /* the settings at the start (struct params) and the change noted during the log */
-    CHECK(mat_load("test_log_dir/run/radar_parameters.mat", &m, err, sizeof err) == 0);
+    snprintf(path, sizeof path, "%s/radar_parameters.mat", dir);
+    CHECK(mat_load(path, &m, err, sizeof err) == 0);
     CHECK(mat_get(&m, "params") != NULL);
     mat_free(&m);
     {
-        FILE *f = fopen("test_log_dir/run/log_info.txt", "r");
+        snprintf(path, sizeof path, "%s/log_info.txt", dir);
+        FILE *f = fopen(path, "r");
         char text[4096] = "";
         const size_t n = f ? fread(text, 1, sizeof text - 1, f) : 0;
         if (f) fclose(f);
@@ -574,6 +709,7 @@ int main(int argc, char **argv)
         return g_failures ? 1 : 0;
     }
     test_files();
+    test_tvr();
     test_errors();
     printf("%s\n", g_failures ? "FAIL" : "PASS");
     return g_failures ? 1 : 0;

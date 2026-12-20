@@ -38,7 +38,7 @@ function ok = test_modes()
 %      true range and radial velocity.
 %  10. cfg.proc.dopplerWindow: Hann, Blackman and rectangular windows with
 %      their MTI notch widths; an unknown window stops with a message.
-%  11. Manual DDC record (cfg.rx.manualDdc): nDdc = 1800 samples, the first
+%  11. Manual DDC record (cfg.rx.manualDdc): nDdc = 1820 samples, the first
 %      at ddcT0_s = 0 (the record starts before the PRI start): the sizes, the
 %      time of the first sample (rounded to the ADC grid), the PRI header, the
 %      range cells of both windows as with the automatic record (within one
@@ -81,15 +81,15 @@ ok = report('mode 0: both sub-pulses phase codes with mismatch filters', ...
 
 %% 2) the other modes, all 8 of them, and a mode with one sub-pulse per PRI
 c = cfg;  c.modes.active = 1;  c = apply_radar_mode(c);
-ok = report('mode 1 ''lfm_mode'': both sub-pulses LFM, matched filters', strcmp(c.modes.name, 'lfm_mode') && ...
+ok = report('mode 1 ''lfm_mode'': F2 only, LFM, matched filter', strcmp(c.modes.name, 'lfm_mode') && ...
             strcmp(c.wave.short.type, 'lfm') && strcmp(c.wave.long.type, 'lfm') && ...
-            strcmp(c.wave.long.compression, 'matched') && c.wave.short.enable && c.wave.long.enable) && ok;
+            strcmp(c.wave.long.compression, 'matched') && ~c.wave.short.enable && c.wave.long.enable) && ok;
 allOk = true;
 for k = 0:7
     c = cfg;  c.modes.available = 0:7;  c.modes.active = k;  c = apply_radar_mode(c);
     c.console.enable = false;  c.ant.nElements = 1;
     s = setup_radar(c);
-    allOk = allOk && s.mode.active == k && isequal(s.mode.available, 0:7) && s.wave.short.nRange > 0 && ...
+    allOk = allOk && s.mode.active == k && isequal(s.mode.available, 0:7) && (s.wave.short.nRange > 0) == (k ~= 1) && ...
             s.wave.long.nRange > 0 && (k < 3 || strcmp(c.modes.name, sprintf('mode_%d', k)));
 end
 ok = report('modes 0 ... 7 (cfg.modes.available = 0:7): every mode file loads and sets up', allOk) && ok;
@@ -101,6 +101,35 @@ ok = report('mode 7 with the short pulse off: no short-pulse cells, the long pul
 c.modes.active = 0;  c = apply_radar_mode(c);
 ok = report('back to mode 0: both sub-pulses and the phase codes again', c.wave.short.enable && ...
             c.wave.long.enable && strcmp(c.wave.short.type, 'phasecode')) && ok;
+
+%% TVR diagrams and wire indices. Independent expectations, including the truncated F2 tail.
+for k = 0:1
+    c = cfg;  c.modes.active = k;  c = apply_radar_mode(c);
+    c.console.enable = false;  c.udp.format = 'vbdr';
+    s = setup_radar(c);
+    assert(s.pri == 1185e-6 && s.fsOut == 2e6 && s.chDbf == 1 && ~s.dbf.enabled);
+    assert(s.vbdr.port == 7121 && s.vbdr.nPackets == 2);
+    if k == 0
+        assert(isequal(s.pulseOn, [true true]) && s.nDdc == 1939);
+        assert(s.wave.short.tTx_s == 0 && s.wave.short.width_s == 13e-6);
+        assert(s.wave.long.tTx_s == 180e-6 && s.wave.long.width_s == 58e-6);
+        assert(isequal(s.rxWindow_s.short, [18e-6 76e-6]) && isequal(s.rxWindow_s.long, [243e-6 905e-6]));
+        assert(isequal(s.wave.short.rxIdx, 163:278) && isequal(s.wave.long.rxIdx, 613:1936));
+        assert(s.vbdr.nSpectrum == 1200 && s.vbdr.spectrumStart_s == 1000e-6);
+        zero = [127 487];  tx = [0 180e-6];
+    else
+        assert(isequal(s.pulseOn, [false true]) && s.nDdc == 2221 && isempty(s.wave.short.rxIdx));
+        assert(s.wave.long.tTx_s == 0 && s.wave.long.width_s == 71e-6);
+        assert(isequal(s.rxWindow_s.long, [76e-6 1071e-6]) && isequal(s.wave.long.rxIdx, 239:2221));
+        assert(s.vbdr.nSpectrum == 600 && s.vbdr.spectrumStart_s == 1100e-6);
+        zero = 87;  tx = 0;
+    end
+    assert(isequal(s.vbdr.zeroDelayIdx, zero));
+    assert(all(abs(s.tDdc(zero).' - 0.5/s.fsOut - tx) <= 0.5/s.fs + 1e-12));
+    assert(abs(s.vbdr.spectrumEnd_s - s.vbdr.spectrumStart_s - 50e-6) < 1e-12);
+    assert(abs(s.vbdr.noiseEnd_s - s.vbdr.spectrumEnd_s - 25e-6) < 1e-12);
+end
+ok = report('TVR modes 0 and 1: TX, RX, zero delays, spectrum and noise gates', true) && ok;
 
 %% 3) invalid modes
 base = cfg;  base.console.enable = false;  base.ant.nElements = 1;
@@ -121,8 +150,8 @@ for i = 1:size(bad, 1)
     if ischar(v), v = ['''' v '''']; else, v = mat2str(v); end
     ok = report(sprintf('refused: %s = %s', bad{i, 1}, v), ~isempty(strfind(msg, bad{i, 3}))) && ok;
 end
-% phase-code chips shorter than a DDC sample (0.25 us at 2 MHz; 25 chips as in the default file)
-c = base;  c.wave.short.chip_s = 0.25e-6;  c.wave.short.width_s = 6.25e-6;
+% phase-code chips shorter than a DDC sample (0.25 us at 2 MHz; 13 chips as in the default file)
+c = base;  c.wave.short.chip_s = 0.25e-6;  c.wave.short.width_s = 3.25e-6;
 msg = '';
 try
     setup_radar(c);
@@ -340,14 +369,15 @@ for i = 1:size(ref, 1)
                 s.cpi.rowLen, s.dop.notchBins), max(abs(s.dop.window - w0 / norm(w0))) < 1e-12 && ...
                 s.dop.notchBins == round(c.cfar.notchWidth * ref{i, 2} * s.dop.nfft / s.cpi.rowLen)) && ok;
 end
-c.proc.dopplerWindow = 'kaiser';
+c.proc.dopplerWindow = 'no_such_window';
 msg = '';
 try, setup_radar(c); catch err, msg = err.message; end
-ok = report('refused: cfg.proc.dopplerWindow = ''kaiser''', ~isempty(strfind(msg, 'cfg.proc.dopplerWindow'))) && ok;
+ok = report('refused: cfg.proc.dopplerWindow = ''no_such_window''', ~isempty(strfind(msg, 'cfg.proc.dopplerWindow'))) && ok;
 
 %% 11) manual DDC record
-sA = setup_radar(base);
-c = base;  c.rx.manualDdc = true;  c.rx.nDdc = 1800;  c.rx.ddcT0_s = 0;
+automatic = base;  automatic.rx.manualDdc = false;
+sA = setup_radar(automatic);
+c = base;  c.rx.manualDdc = true;  c.rx.nDdc = 1820;  c.rx.ddcT0_s = 0;
 sM = setup_radar(c);
 hdr = pulse_header(sM, struct('scan', 1, 'time_s', 0, 'az_deg', 0, 'pri_s', sM.pri, 'staggerIdx', 1), 1);
 dt = 1 / sM.fsOut;
@@ -360,18 +390,18 @@ end
 ok = report(sprintf(['manual DDC record: %d samples (automatic %d), the first at %.4f us (set 0, ADC grid), record ', ...
                      '%.2f ... %.1f us, range %.2f / %.2f km as automatic'], sM.nDdc, sA.nDdc, sM.ddcT0_s*1e6, ...
                      sM.rxStart_s*1e6, sM.tAdc(end)*1e6, sM.wave.short.range_m(1)/1e3, sM.wave.long.range_m(1)/1e3), ...
-            sM.nDdc == 1800 && abs(sM.ddcT0_s) <= 0.5/sM.fs + 1e-15 && sM.rxStart_s < 0 && sM.tAdc(end) < sM.pri && ...
+            sM.nDdc == 1820 && abs(sM.ddcT0_s) <= 0.5/sM.fs + 1e-15 && sM.rxStart_s < 0 && sM.tAdc(end) < sM.pri && ...
             sM.ddcRecord.manual && hdr.ddcT0_s == sM.ddcT0_s && hdr.rxStart_s == sM.rxStart_s && cellsOk) && ok;
 c.sim.nScans = 1;  c.sim.sectors_deg = [5 25];  c.clutter.enable = false;  c.display.enable = false;
 c.io.saveRaw = false;  c.track.enable = false;
-c.targets = [make_target('S', 10, 15e3, 13, 2000, -150, 0), make_target('L', 100, 60e3, 17, 4000, 200, 0)];
+c.targets = [make_target('S', 10, 6e3, 13, 500, -150, 0), make_target('L', 100, 60e3, 17, 4000, 200, 0)];
 r = run_radar_sim(c);
 found = find_targets(r, c);
-ok = report(sprintf('manual DDC record, simulation: S at 15 km (short) and L at 60 km (long) found: %s', found), ...
+ok = report(sprintf('manual DDC record, simulation: S at 6 km (short) and L at 60 km (long) found: %s', found), ...
             strcmp(found, 'SL')) && ok;
-bad = {'rx.nDdc', [], 'cfg.rx.nDdc';  'rx.nDdc', 2100, 'shortest PRI';  'rx.nDdc', 12.5, 'cfg.rx.nDdc'};
+bad = {'rx.nDdc', [], 'cfg.rx.nDdc';  'rx.nDdc', 2600, 'shortest PRI';  'rx.nDdc', 12.5, 'cfg.rx.nDdc'};
 for i = 1:size(bad, 1)
-    cb = base;  cb.rx.manualDdc = true;  cb.rx.nDdc = 1800;
+    cb = base;  cb.rx.manualDdc = true;  cb.rx.nDdc = 1820;
     f = strsplit(bad{i, 1}, '.');  cb.(f{1}).(f{2}) = bad{i, 2};
     msg = '';
     try, setup_radar(cb); catch err, msg = err.message; end

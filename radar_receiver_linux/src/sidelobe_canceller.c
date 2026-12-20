@@ -109,19 +109,20 @@ static double min_eigenvalue(const double *ar, const double *ai, int nA, int K, 
 
 /* The weights of the sub-pulse from the training samples of this PRI (QRD-SMI; QRD-RLS and NLMS
  * go on from the state of the earlier PRIs), then every beam minus the weighted auxiliary
- * elements, in place in beamRe / beamIm. */
-void sidelobe_canceller(const RadarConfig *cfg, const PulseConfig *pc, const PriData *pri, PulseState *s,
-                        int nThreads)
+ * elements, in place in the newest CPI slot. */
+void sidelobe_canceller(const RadarConfig *cfg, const PulseConfig *pc, PulseState *s, int nThreads)
 {
-    const int nA = cfg->nAux, nB = cfg->nBeams, K = pc->slcTrainCount, n = pc->ddcCount;
-    const int nD = cfg->nChUsed > 0 ? cfg->nChUsed : cfg->nCh;
+    const int nA = cfg->nAux, nB = cfg->nBeams, K = pc->slcTrainCount, n = pc->nRange;
+    const int first = pc->slcTrainFirst - pc->rxFirst;      /* output 0 is aligned to rxFirst, even with mfShift */
+    float *mainRe = s->cpiRe + (size_t)s->mfLast * s->nCells;
+    float *mainIm = s->cpiIm + (size_t)s->mfLast * s->nCells;
     (void)nThreads;
-    /* training samples: the auxiliary elements and the DBF output of the main channels */
+    /* Train on the same compressed range cells in both inputs. */
     double P = 0.0;
     for (int a = 0; a < nA; a++) {
-        const int16_t *x = pri->iq + 2 * ((size_t)cfg->chSlc[a] * pri->nSamples + pc->slcTrainFirst);
         for (int k = 0; k < K; k++) {
-            const double re = x[2 * k], im = x[2 * k + 1];
+            const size_t j = (size_t)a * n + first + k;
+            const double re = s->auxRe[j], im = s->auxIm[j];
             s->trARe[(size_t)a * K + k] = re;
             s->trAIm[(size_t)a * K + k] = im;
             P += re * re + im * im;
@@ -131,29 +132,12 @@ void sidelobe_canceller(const RadarConfig *cfg, const PulseConfig *pc, const Pri
     /* noise power of an auxiliary element: the smallest eigenvalue of the covariance of the training
      * samples (one auxiliary element: 30 dB below its power) */
     const double Pn = nA > 1 ? min_eigenvalue(s->trARe, s->trAIm, nA, K, s->slcEig) : P * 1e-3;
-    const int j0 = pc->slcTrainFirst - pc->ddcFirst;      /* the training samples in the segment */
-    if (j0 >= 0 && j0 + K <= n) {                           /* ... the DBF output has them already */
-        for (int b = 0; b < nB; b++)
-            for (int k = 0; k < K; k++) {
-                s->trMRe[(size_t)b * K + k] = s->beamRe[(size_t)b * n + j0 + k];
-                s->trMIm[(size_t)b * K + k] = s->beamIm[(size_t)b * n + j0 + k];
-            }
-    } else {                                                /* (short pulse: segment cut at the handover) */
-        memset(s->trMRe, 0, sizeof(double) * (size_t)nB * K);
-        memset(s->trMIm, 0, sizeof(double) * (size_t)nB * K);
-        for (int c = 0; c < nD; c++) {
-            const int16_t *x = pri->iq + 2 * ((size_t)cfg->chDbf[c] * pri->nSamples + pc->slcTrainFirst);
-            for (int b = 0; b < nB; b++) {
-                const double wr = cfg->dbfEnabled ? cfg->wRe[b * nD + c] : 1.0, wi = cfg->dbfEnabled ? cfg->wIm[b * nD + c] : 0.0;
-                double *mr = s->trMRe + (size_t)b * K, *mi = s->trMIm + (size_t)b * K;
-                for (int k = 0; k < K; k++) {
-                    const double re = x[2 * k], im = x[2 * k + 1];
-                    mr[k] += wr * re - wi * im;
-                    mi[k] += wr * im + wi * re;
-                }
-            }
+    for (int b = 0; b < nB; b++)
+        for (int k = 0; k < K; k++) {
+            const size_t j = (size_t)b * n + first + k;
+            s->trMRe[(size_t)b * K + k] = mainRe[j];
+            s->trMIm[(size_t)b * K + k] = mainIm[j];
         }
-    }
     double *x = s->slcX, *d = s->slcD;
     if (cfg->slcMethod == SLC_NLMS) {
         if (!s->slcStarted) {
@@ -231,11 +215,10 @@ void sidelobe_canceller(const RadarConfig *cfg, const PulseConfig *pc, const Pri
         }
     }
     s->slcStarted = 1;
-    /* y_b = x_b - sum_a conj(A_ab) aux_a over the whole segment */
-    load_channels(pc, pri, cfg->chSlc, nA, s->auxRe, s->auxIm);
+    /* y_b = x_b - sum_a conj(A_ab) aux_a over all compressed range cells */
     #pragma omp parallel for schedule(static) num_threads(team_size(nThreads, nB)) if(nB > 1)
     for (int b = 0; b < nB; b++) {
-        float *restrict yr = s->beamRe + (size_t)b * n, *restrict yi = s->beamIm + (size_t)b * n;
+        float *restrict yr = mainRe + (size_t)b * n, *restrict yi = mainIm + (size_t)b * n;
         for (int a = 0; a < nA; a++) {
             const float wr = (float)s->slcARe[a * nB + b], wi = (float)-s->slcAIm[a * nB + b];   /* conj(A) */
             const float *restrict ar = s->auxRe + (size_t)a * n, *restrict ai = s->auxIm + (size_t)a * n;

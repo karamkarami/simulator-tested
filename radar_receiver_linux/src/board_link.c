@@ -6,7 +6,7 @@
  *   write:  "CNTL W 0x02 0x1C"  ->  "CNTL W 0x02 0x1C Returned Value = 0x00000000"
  *   read:   "CNTL R 0x02 0x00"  ->  "CNTL R 0x02 0x00 Returned Value = 0x0000001C"
  *
- * The board listens on its command port (5000) and answers to the receiver PC (port 5100).
+ * The TVR board listens on UDP port 5000 and replies to the sender of the command.
  */
 #if defined(_WIN32)
 #  ifndef _CRT_SECURE_NO_WARNINGS
@@ -51,9 +51,9 @@ typedef int sock_t;
 static const struct { int address; const char *name, *reg; } g_items[BOARD_N_ITEMS] = {
     { 0x00, "Radar Mode",      "Radar_Mode" },
     { 0x01, "Phase Code",      "Code_index" },
-    { 0x02, "F1",              "F1_Freq" },
+    { 0x02, "F1",              "RF_Frequency" },
     { 0x03, "F2",              "F2_Freq" },
-    { 0x05, "Stagger Pattern", "PRF_index" },
+    { 0x05, "Stagger Pattern", "PRT_index" },
     { 0x28, "Operation Mode",  "Operation_Mode" },
     { 0x29, "STC Main",        "STC_Main" },
     { 0x2A, "STC J1",          "STC_J1" },
@@ -64,6 +64,7 @@ static const struct { int address; const char *name, *reg; } g_items[BOARD_N_ITE
     { 0x2F, "Gain J2",         "Gain_J2" },
     { 0x30, "Gain J3",         "Gain_J3" },
     { 0x32, "RPM",             "RPM (simulator)" },
+    { 0x02, "RF Frequency",    "RF_Frequency" },
     { 0x31, "Ext Trig",        "Ext_Trig" },
 };
 
@@ -97,27 +98,28 @@ void board_format_reply(char *buf, size_t len, int write, int address, int value
 }
 
 /* Skips spaces; reads "0x<hex>" (1 ... 8 digits). Returns the position after it, NULL if none. */
-static const char *read_hex(const char *p, unsigned long *v)
+static const char *read_hex(const char *p, unsigned long *v, int digits)
 {
     while (*p == ' ' || *p == '\t') p++;
     if (p[0] != '0' || (p[1] != 'x' && p[1] != 'X') || !isxdigit((unsigned char)p[2])) return NULL;
     char *end;
     *v = strtoul(p + 2, &end, 16);
-    return end - (p + 2) <= 8 ? end : NULL;
+    return end - (p + 2) <= digits ? end : NULL;
 }
 
 int board_parse_command(const char *text, int *write, int *address, int *value)
 {
     const char *p = text;
     while (*p == ' ' || *p == '\t') p++;
-    if (strncmp(p, "CNTL", 4) != 0) return 0;
+    if (strncmp(p, "CNTL", 4) != 0 || (p[4] != ' ' && p[4] != '\t')) return 0;
     p += 4;
     while (*p == ' ' || *p == '\t') p++;
     const char op = (char)toupper((unsigned char)*p);
     if (op != 'W' && op != 'R') return 0;
     p++;
     unsigned long a, v;
-    if (!(p = read_hex(p, &a)) || !(p = read_hex(p, &v)) || a > 0xFF) return 0;
+    if ((*p != ' ' && *p != '\t') || !(p = read_hex(p, &a, 2)) ||
+        (*p != ' ' && *p != '\t') || !(p = read_hex(p, &v, 2)) || (op == 'R' && v)) return 0;
     while (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n' || *p == 0) {
         if (*p == 0) {
             *write = op == 'W';
@@ -144,7 +146,9 @@ int board_parse_reply(const char *text, int write, int address, int value, uint3
     while (*p == ' ') p++;
     if (*p != '=') return 0;
     unsigned long r;
-    if (!read_hex(p + 1, &r)) return 0;
+    if (!(p = read_hex(p + 1, &r, 8))) return 0;
+    while (isspace((unsigned char)*p)) p++;
+    if (*p) return 0;
     *returned = (uint32_t)r;
     return 1;
 }
@@ -310,8 +314,19 @@ struct BoardSim {
     sock_t             sock;
     struct sockaddr_in reply;
     uint8_t            regs[256];
-    int                verbose;
+    int                verbose, tvr;
 };
+
+/* Table of control registers in the TVR protocol. Unsupported requests leave the board unchanged. */
+static int tvr_command_valid(int address, int value)
+{
+    switch (address) {
+    case 0x00: case 0x28: return value <= 1;
+    case 0x01: case 0x05: return value <= 3;
+    case 0x02:            return value <= 50;    /* 150 ... 200 MHz */
+    default:              return 0;
+    }
+}
 
 BoardSim *board_sim_open(int port, const char *replyHost, int replyPort, const uint8_t *regs, int verbose,
                          char *err, size_t errLen)
@@ -322,7 +337,8 @@ BoardSim *board_sim_open(int port, const char *replyHost, int replyPort, const u
     }
     BoardSim *b = calloc(1, sizeof *b);
     if (!b) { net_stop(); snprintf(err, errLen, "out of memory"); return NULL; }
-    if (!resolve(replyHost, replyPort, &b->reply)) {
+    b->tvr = replyHost == NULL;
+    if (!b->tvr && !resolve(replyHost, replyPort, &b->reply)) {
         snprintf(err, errLen, "unknown address %s of the receiver PC", replyHost);
         free(b);
         net_stop();
@@ -336,7 +352,9 @@ BoardSim *board_sim_open(int port, const char *replyHost, int replyPort, const u
     }
     if (regs) memcpy(b->regs, regs, sizeof b->regs);
     b->verbose = verbose;
-    if (verbose)
+    if (verbose && b->tvr)
+        fprintf(stderr, "TVR board commands: listening on UDP port %d, replying to sender\n", port);
+    else if (verbose)
         fprintf(stderr, "Board commands: listening on UDP port %d, answers to %s:%d\n", port, replyHost, replyPort);
     return b;
 }
@@ -345,27 +363,30 @@ int board_sim_poll(BoardSim *b, int wait_ms, uint32_t *written)
 {
     if (!b) return 0;
     int n = 0;
-    char buf[512], reply[160];
+    char buf[512], reply[560];
     for (int guard = 0; guard < 256; guard++) {
         if (wait_readable(b->sock, n == 0 ? wait_ms : 0) <= 0) break;
-        if (recv_text(b->sock, buf, sizeof buf, NULL) < 0) continue;
+        struct sockaddr_in from;
+        if (recv_text(b->sock, buf, sizeof buf, &from) < 0) continue;
         n++;
         int write, address, value;
-        if (!board_parse_command(buf, &write, &address, &value)) {
+        if (!board_parse_command(buf, &write, &address, &value) || (b->tvr && !tvr_command_valid(address, value))) {
             if (b->verbose) fprintf(stderr, "board command: unknown \"%.80s\"\n", buf);
             continue;
         }
         if (write) {
             b->regs[address] = (uint8_t)value;
             if (written) written[address / 32] |= 1u << (address % 32);
-            board_format_reply(reply, sizeof reply, 1, address, value, 0);
             if (b->verbose) fprintf(stderr, "board command: write %s (0x%02X) = %d\n", board_register_name(address), address, value);
         } else {
-            board_format_reply(reply, sizeof reply, 0, address, 0, b->regs[address]);
             if (b->verbose) fprintf(stderr, "board command: read  %s (0x%02X) -> %d\n", board_register_name(address), address,
                                     b->regs[address]);
         }
-        sendto(b->sock, reply, (int)strlen(reply), 0, (const struct sockaddr *)&b->reply, (socklen_t)sizeof b->reply);
+        /* Echo the exact command, including the spelling of hexadecimal digits. */
+        buf[strcspn(buf, "\r\n")] = 0;
+        snprintf(reply, sizeof reply, "%s Returned Value = 0x%08X", buf, write ? 0u : (unsigned)b->regs[address]);
+        const struct sockaddr_in *dest = b->tvr ? &from : &b->reply;
+        sendto(b->sock, reply, (int)strlen(reply), 0, (const struct sockaddr *)dest, (socklen_t)sizeof *dest);
     }
     return n;
 }

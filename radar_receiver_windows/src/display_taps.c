@@ -70,15 +70,15 @@ static int tap_bin(const Processor *p, double r)
     return b >= 0 && b < p->nBins ? b : -1;
 }
 
-/* Adds |x|^2 of the selected beam after DBF or after the SLC (pulse compression input inside the
- * receive interval) or after the pulse compression to the profile. */
+/* DBF samples are in the receive interval. Pulse compression and SLC
+ * profiles use the same range axis, tapped before and after cancellation. */
 void profile_add(Processor *p, int pulse, const PulseState *s)
 {
     const RadarConfig *cfg = p->cfg;
     const PulseConfig *pc = &cfg->pulse[pulse];
     const double handover = cfg->handover_m;
     const int b = p->profileBeam;
-    if (p->profileKind == PROFILE_DBF || p->profileKind == PROFILE_SLC) {   /* (the SLC: the same samples) */
+    if (p->profileKind == PROFILE_DBF) {
         const int n = pc->ddcCount;
         const float *xr = s->beamRe + (size_t)b * n, *xi = s->beamIm + (size_t)b * n;
         for (int k = 0; k < pc->rxCount; k++) {

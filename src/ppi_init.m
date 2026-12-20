@@ -26,9 +26,9 @@ function ppi = ppi_init(sys)
 %   arc about one beamwidth long), both, or the raw video (the DDC output of
 %   the elements averaged non-coherently, the receive intervals of both
 %   sub-pulses joined, colour = power above the noise; ppi_video_init.m),
-%   the DBF output (only with the DBF), the SLC output (only with the
-%   sidelobe canceller) or the pulse compression output of the beam chosen in
-%   'Beam' (DBF out, SLC out, MF out; the same colours);
+%   the DBF output (only with the DBF), the pulse compression output or the
+%   SLC output (only with the sidelobe canceller) of the beam chosen in
+%   'Beam' (DBF out, MF out, SLC out; the same colours);
 %   shows or hides the short/long-pulse
 %   data, the true targets, range rings, plot labels and the antenna; filters
 %   by SNR and age; shows or hides the tracks (hollow triangles: confirmed
@@ -201,7 +201,7 @@ h.ui.showMode = uicontrol(fig, 'Style', 'popupmenu', 'Units', 'normalized', 'Pos
     'Callback', @(src, evt) ppi_callbacks('option', fig, 'showMode', modes{get(src, 'Value')}));
 opt.showMode = show0;
 opt.modes = modes;
-% Beam after the DBF: DBF out, SLC out, MF out and the range-Doppler map
+% Beam after the DBF: DBF out, MF out, SLC out and the range-Doppler map
 y = y - rowH;
 label('Beam', [x0 y 0.05 rowH]);
 beamNames = cell(1, sys.nBeams);
@@ -291,7 +291,7 @@ helpH = 0.085;
 mono = 'FixedWidth';                                       % MATLAB's monospaced font
 if exist('OCTAVE_VERSION', 'builtin'), mono = 'Monospace'; end
 h.timing = uicontrol(fig, 'Style', 'text', 'String', '', 'Units', 'normalized', ...
-    'Position', [x0 0.015+helpH w 0.2], 'BackgroundColor', [0.08 0.08 0.08], ...
+    'Position', [x0 0.015+helpH w 0.22], 'BackgroundColor', [0.08 0.08 0.08], ...
     'ForegroundColor', [0.85 0.85 0.85], 'HorizontalAlignment', 'left', 'FontName', mono, 'FontSize', 8);
 uicontrol(fig, 'Style', 'text', 'Units', 'normalized', 'Position', [x0 0.01 w helpH], ...
     'BackgroundColor', 'k', 'ForegroundColor', [0.6 0.6 0.6], 'HorizontalAlignment', 'left', ...

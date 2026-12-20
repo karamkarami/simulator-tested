@@ -159,6 +159,7 @@ void mat_write_struct(MatWriter *w, const char *name, int nFields, const char *c
         const int32_t l = (int32_t)strlen(fieldNames[k]) + 1;
         if (l > len) len = l;
     }
+    if (nFields < 0) abort();
     char *names = calloc((size_t)nFields, (size_t)len);
     if (!names) abort();
     for (int k = 0; k < nFields; k++) memcpy(names + (size_t)k * len, fieldNames[k], strlen(fieldNames[k]));
@@ -264,6 +265,14 @@ void mat_struct_double(MatStruct *s, const char *field, const double *v, size_t 
 
 void mat_struct_scalar(MatStruct *s, const char *field, double v) { mat_struct_double(s, field, &v, 1, 1); }
 
+void mat_struct_int16(MatStruct *s, const char *field, const int16_t *v, size_t rows, size_t cols)
+{
+    Buf m = { 0 };
+    matrix_head(&m, mxINT16, (uint32_t)rows, (uint32_t)cols, "");
+    element(&m, miINT16, v, (uint32_t)(sizeof(int16_t) * rows * cols));
+    matrix_end(add_field(s, field), &m);
+}
+
 void mat_struct_single(MatStruct *s, const char *field, const float *re, const float *im, const size_t *dims, int nd)
 {
     Buf m = { 0 };
@@ -308,7 +317,7 @@ static void struct_element(Buf *out, const char *name, MatStruct *s)
         const int32_t l = (int32_t)strlen(s->f[k].name) + 1;
         if (l > len) len = l;
     }
-    char *names = calloc((size_t)(s->n ? s->n : 1), (size_t)len);
+    char *names = calloc((size_t)(s->n > 0 ? s->n : 1), (size_t)len);
     if (!names) abort();
     for (int k = 0; k < s->n; k++) memcpy(names + (size_t)k * len, s->f[k].name, strlen(s->f[k].name));
     matrix_head(&m, mxSTRUCT, 1, 1, name);

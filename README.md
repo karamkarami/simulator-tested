@@ -2,11 +2,10 @@
 
 A simple, modular MATLAB simulation of a 170 MHz (VHF) rotating search radar. The
 receive antenna is a column of 48 elements (selectable) with digital
-beamforming (DBF) in elevation, and every PRI holds a short and a long
-sub-pulse. Everything from the 120 MHz ADC samples on the 30 MHz IF down to
+beamforming (DBF) in elevation, with one or two transmitted pulses per PRI. Everything from the 120 MHz ADC samples on the 30 MHz IF down to
 the PPI display is simulated. Each processing block is a short function in
 `src/`. All parameters are in `radar_config.m` and in the files of the (at
-most 6) radar modes `modes/radar_config_mode_<k>.m`: each mode has its own
+most 8) radar modes `modes/radar_config_mode_<k>.m`: each mode has its own
 waveforms, transmit times, receive windows, PRF, STC and its own receiver
 processing chain (CFAR, tracker, windows, CPI buffer, ...; see "Radar
 modes"). The PRF is fixed, staggered or changes from scan to scan.
@@ -20,7 +19,8 @@ optional Qt PPI and serial output (see `radar_receiver_windows/README.md`
 or `radar_receiver_linux/README.md`; below `radar_receiver_<os>`).
 
 ```
- PRI:  short pulse 25 us at 0 | receive (near range) | long pulse 150 us at 200 us | receive (far range)
+ Mode 0: F1 0-13 us | RX 18-76 us | F2 180-238 us | RX 243-905 us
+ Mode 1: F2 0-71 us | RX 76-1071 us
  per target: position from its motion -> power from the radar equation (Swerling 1)
  echoes + clutter + Tx leakage (40 dB isolation), 30 MHz IF, 48 elements
  x STC (attenuation over the receive window) + thermal noise
@@ -36,13 +36,12 @@ or `radar_receiver_linux/README.md`; below `radar_receiver_<os>`).
         |                             (-> radar_receiver_<os>/, the same processing in C)
         v  split in time: short-pulse samples | long-pulse samples
  DBF (21 x 48 matrix, off for 1 element; the elements cfg.rx.nChannelsUsedDbf) -> [21 beams x nSamples] per sub-pulse
- SLC (optional, cfg.slc): every beam minus the auxiliary elements cfg.rx.nChannelsUsedSlc with adaptive
-         weights (QRD-SMI, QRD-RLS or NLMS, trained in every PRI)  -> [21 beams x nSamples]
- Pulse compression (valid convolution): matched filter (range window for LFM, cfg.proc.rangeWindow) or, for a phase code,
-         the mismatch filter of inputs/phase_code.mat      -> [21 beams x nRange]   (range/delay axes)
- CPI buffer (circular, the pulses of one CPI)              -> [21 x nRange x 114], short and long
+ Pulse compression of beams and auxiliary elements (matched or mismatch filter) -> range cells
+ SLC (optional, cfg.slc): subtract compressed auxiliary elements from each compressed beam
+         using QRD-SMI, QRD-RLS or NLMS -> [nBeams x nRange]
+ CPI buffer (circular) -> [nBeams x nRange x cpiLength], per enabled pulse
  MTI  fixed PRF: 3-pulse canceller | staggered: weights from file | or an FIR filter from file (cfg.mti.type)
- Doppler fixed: window + FFT 128 (next power of 2 of 114) | staggered: de-interleave, window, FFT 32, NCI,
+ Doppler fixed: window + FFT 128 (next power of 2 of 96) | staggered: de-interleave, window, FFT 32, NCI,
          or the NUFFT of the whole CPI on a velocity grid (cfg.proc.staggerDoppler = 'nufft')
  CFAR on every range-Doppler map: CA, GO, SO, OS or CE (censored) detector (cfg.cfar.type) with the
          2-D, 1-D range or 1-D Doppler window (cfg.cfar.method),
@@ -56,6 +55,12 @@ or `radar_receiver_linux/README.md`; below `radar_receiver_<os>`).
           hypotheses, N-scan pruning) with the same IMM-UKF filter
  PPI display (updated while the antenna turns): plots / detections / raw video, tracks, block, console and display times
 ```
+
+Modes 0 and 1 follow the TVR timings below. The default transport is RDDC.
+See [VBDR stream and board control](#vbdr-stream-and-board-control) for
+the TVR settings and a loopback example. The historical measurements and
+scenarios with 25/150 us pulses, 80 km range and a 1 kHz PRF use the
+original dual LFM profile, now available as mode 3.
 
 ## 170 MHz (VHF)
 
@@ -211,13 +216,10 @@ refused with a message.)
 
 | Mode | Name | Sub-pulses | Timing | PRF |
 |---|---|---|---|---|
-| 0 | `medium_mode` | both phase codes (P4, 25 / 150 chips of 1 us), mismatch filters | short at 0, long at 200 us, windows from the pulse ends, to 80 km | fixed 1 kHz |
-| 1 | `lfm_mode` | both LFM (1 MHz), Taylor-windowed matched filter (the waveforms before the modes) | as mode 0 | fixed 1 kHz |
+| 0 | `medium_mode` | TVR dual, P4 13 / 58 chips of 1 us with mismatch filters | TX at 0 and 180 us, up to 100.05 km | 1185 us (~844 Hz) |
+| 1 | `lfm_mode` | TVR single F2, 71 us LFM (1 MHz), Taylor window | TX at 0 us, nominal 150 km | 1185 us (~844 Hz) |
 | 2 | `long_range_mode` | both LFM (25 / 125 us) | short at 11 us (received 40 - 248 us), long at 321 us (received 533 - 1780 us, to 200 km) | fixed 1.8 ms |
-| 3 ... 7 | `mode_3` ... `mode_7` | not yet defined: the settings of mode 1, to be edited | as mode 1 | fixed 1 kHz |
-
-The processing settings of modes 0 ... 7 are all the same so far (those of
-the radar before the modes); edit them per mode.
+| 3 ... 7 | `mode_3` ... `mode_7` | Original dual LFM profiles | 25 us at 0, 150 us at 200 us, up to 80 km | fixed 1 kHz |
 
 `src/apply_radar_mode.m` runs the mode file of `cfg.modes.active`. Every mode file sets the same fields (all of them), so
 selecting another mode replaces them all; a new setting of the processing goes
@@ -228,7 +230,6 @@ and that `radar_config.m` sets none of them). Another mode in a script:
 cfg = radar_config;
 cfg.modes.active = 1;               % one of cfg.modes.available
 cfg = apply_radar_mode(cfg);        % every setting of mode 1; changes after this are kept
-cfg.wave.short.enable = false;      % e.g. only the long pulse (better: in the mode file)
 results = run_radar_sim(cfg);
 ```
 
@@ -278,8 +279,9 @@ cfg.io.saveMf = true;  cfg.io.saveDoppler = true;        % matched filter / Dopp
 cfg.track.method = 'tomht';         % 'ekf', 'pmbm' or 'tomht' (track-oriented MHT, IMM-UKF)
 results = run_radar_sim(cfg);
 
-cfg = radar_config;                 % radar mode 1 (LFM), only the long pulse (see "Radar modes")
-cfg.modes.active = 1;
+cfg = radar_config;                 % dual LFM reference for the 960-1040 Hz PRF file
+cfg.modes.available = [0 1 2 3];
+cfg.modes.active = 3;
 cfg = apply_radar_mode(cfg);
 cfg.wave.short.enable = false;
 cfg.prf.mode = 'scan2scan';         % PRF from scan to scan (inputs/scan2scan_prf.mat), fixed in a scan
@@ -342,7 +344,7 @@ file was built for other values (for example after you change
 | `src/udp_sender_open.m`, `udp_make_packets.m`, `udp_send_pulse.m`, `udp_send_packets.m`, `udp_send_datagram.m`, `udp_sender_close.m`, `udp_receiver_open.m`, `udp_receive_pulse.m` | UDP streaming of the DDC output (sender and reference receiver) |
 | `src/ddc_segment.m` | DDC samples of a sub-pulse for the pulse compression (zeros outside its receive interval) |
 | `src/digital_beamforming.m` | DBF |
-| `src/sidelobe_canceller.m` | sidelobe canceller after the DBF: weights by QRD-SMI, QRD-RLS (Givens rotations) or NLMS from the training samples, carried over the PRIs (`cfg.slc`) |
+| `src/sidelobe_canceller.m` | sidelobe canceller after pulse compression: weights by QRD-SMI, QRD-RLS (Givens rotations) or NLMS from the training samples, carried over the PRIs (`cfg.slc`) |
 | `src/matched_filter.m`, `plot_range_profile.m` | pulse compression, range/delay/index plots |
 | `src/cpi_buffer_*.m` | circular CPI buffers |
 | `src/mti_filter.m`, `doppler_process.m` | clutter filter (canceller or FIR filter, `cfg.mti.type`), Doppler processing |
@@ -357,8 +359,8 @@ file was built for other values (for example after you change
 | `src/prune_peaks.m`, `detection_reports.m`, `plot_extractor*.m` | pruning (local peaks, sidelobes) and plot extraction |
 | `src/peak_interpolation.m` | interpolation of the detected peaks: radial velocity across the Doppler bins, elevation across the beams (`cfg.report.dopplerInterp`, `elevationInterp`) |
 | `src/ppi_init.m`, `ppi_update.m`, `ppi_callbacks.m` | interactive PPI display |
-| `src/ppi_video_init.m`, `ppi_video_add.m`, `ppi_video_add_row.m`, `ppi_video_reset.m`, `ppi_video_image.m`, `ppi_video_colormap.m` | raw data map of the PPI (display modes *Video*, *DBF out*, *SLC out*, *MF out*) |
-| `src/ppi_profile_row.m`, `ppi_rd_map.m` | DBF / SLC / pulse compression output of the selected beam joined in range (*DBF out*, *SLC out*, *MF out*); range-Doppler map of the selected beam (second tab of the PPI) |
+| `src/ppi_video_init.m`, `ppi_video_add.m`, `ppi_video_add_row.m`, `ppi_video_reset.m`, `ppi_video_image.m`, `ppi_video_colormap.m` | raw data map of the PPI (display modes *Video*, *DBF out*, *MF out*, *SLC out*) |
+| `src/ppi_profile_row.m`, `ppi_rd_map.m` | DBF / pulse compression / SLC output of the selected beam joined in range (*DBF out*, *MF out*, *SLC out*); range-Doppler map of the selected beam (second tab of the PPI) |
 | `src/ppi_display_modes.m` | the display modes of the PPI (*DBF out* only with the DBF, *SLC out* only with the SLC) |
 | `src/detection_log_init.m`, `detection_log_add.m` | CFAR detections kept for the PPI |
 | `src/cfar_pfa.m` | false alarm probability of a CFAR threshold of any detector (inverse of `cfar_alpha.m`) |
@@ -386,6 +388,7 @@ file was built for other values (for example after you change
 | `stagger_prf.mat` | pairs of a staggered PRI sequence T and its MTI weights w: `priVector_s_<k>` [K x 1], `mtiCoeffs_<k>` [K x L] (row j = weights of an MTI output whose first pulse has stagger position j: the MTI is time varying, so every T of K PRIs has K weight sequences), any numbers k; the mode may use the pairs `cfg.prf.availableStaggerSets` (each must be in the file, its w with K rows; pairs may have different K and L) and uses pair `cfg.prf.staggerSet`; the default file holds the pairs 1 ... max(availableStaggerSets). Default: 4 pairs (pair 1 = 920, 1000, 960, 1040 us as before; then 4, 5 and 4 PRIs of 920 - 1100 us) with 3-pulse weights that null DC and the linear phase of slow clutter. A file with only `priVector_s`, `mtiCoeffs` holds pair 1 |
 | `scan2scan_prf.mat` | `prf_Hz` [1 x N]: the PRFs of the antenna scans for `cfg.prf.mode = 'scan2scan'` (scan s uses `prf_Hz(mod(s-1, N) + 1)`); default 1000, 1040, 960 Hz. Every PRI must hold the receive window (896 us at 80 km) |
 | `mti_fir.mat` | `coeffs` [1 x L] or [K x L] (one row per stagger position): the FIR clutter filter used with `cfg.mti.type = 'fir'`, real, any length; output m = sum_l coeffs(l) x(m+l-1), oldest pulse first. Default: 5 taps, a double zero at zero Doppler and a zero pair at +-3% of the PRF (-88 dB at 2% of the PRF instead of -44 dB with the canceller, -6.5 dB instead of -1.8 dB at a quarter of the PRF) |
+| `phase_code_tvr.mat` | Mode 0 P4 and alternate codes with mismatch filters, 13 and 58 chips |
 | `phase_code.mat` | phase codes and mismatch filters of both sub-pulses (used when `cfg.wave.<pulse>.type = 'phasecode'`), several pairs per sub-pulse (code agility): `shortCode_<k>`, `longCode_<k>` [nChips x 1] complex chip values, first chip sent first, any numbers k; the sub-pulse may use the pairs `cfg.wave.<pulse>.availableCodes` (each must be in the file) (default file: the pairs 1 ... the largest of `availableCodes` of both sub-pulses, 4 by default, 25 and 150 chips of 1 us; code 1 P4, the others polyphase codes pi*r*m^2/N - pi*m whose roots r are chosen so that another code of the set through the filter of a code stays at least 8.7 dB below its own peak); the mode uses pair `cfg.wave.<pulse>.codeIndex`; a file with only `shortCode`, `shortMismatch`, ... holds pair 1; `shortMismatch_<k>`, `longMismatch_<k>`: mismatch filter as a convolution filter (output = conv(code, filter)), by default one coefficient per chip (default: 10 coefficients longer than the code, or `cfg.wave.<pulse>.mismatchLength` coefficients, any length not shorter than the code; smallest peak sidelobe); optional `shortMismatchRate_Hz`, `longMismatchRate_Hz`: sample rate of the filters of all codes of the sub-pulse, when it is not one coefficient per chip (e.g. the DDC output rate) |
 
 The default files also hold `madeFor`, the configuration values they were
@@ -427,14 +430,25 @@ range-Doppler tab of the PPI follows the Doppler axis of the scan.
 
 ## PRI timeline and range coverage
 
-Mode 0 / 1 (receive windows `[]`: from the end of each pulse):
+The TVR modes use a 1185 us PRI (about 844 Hz) with 71 us of
+transmission (6% duty cycle). Gate times in microseconds are relative to
+the trigger. Receive intervals include their start and exclude their end.
 
-| Time in the PRI | Event |
-|---|---|
-| 0 - 25 us | short pulse transmitted (`cfg.wave.short.tTx_s`); Tx leakage in the receiver |
-| 25 - 200 us | short-pulse receive interval |
-| 200 - 350 us | long pulse transmitted (`cfg.wave.long.tTx_s`); Tx leakage in the receiver |
-| 350 - 896 us | long-pulse receive interval, up to `cfg.rx.maxRange_m` (80 km) |
+| Mode | F1 TX | F1 RX | F2 TX | F2 RX | Spectrum | Noise |
+|---|---|---|---|---|---|---|
+| 0, dual | 0–13 | 18–76 | 180–238 | 243–905 | 1000–1050 | 1050–1075 |
+| 1, single | off | off | 0–71 | 76–1071 | 1100–1150 | 1150–1175 |
+
+The 2 MHz DDC sample indices are one-based. Zero delay corresponds to
+indices 127 and 487 in mode 0 and 87 in mode 1. The filter reference is
+sampled at the centre of each 0.5 us cell. The first sample centres are
+therefore −62.75 and −42.75 us, rounded to the nearest 120 MHz ADC sample.
+Mode 0 uses samples 163–278 and 613–1936. In mode 1 the 2221 samples
+end at a nominal centre of 1067.25 us, before the 1071 us gate end.
+`cfg.rx.clipToRecord` lets the receiver use the intersection (239–2221).
+It tests only complete echoes, giving a final range of about 149.4 km.
+For a 4 MHz RDDC experiment, set `cfg.rx.manualDdc = false` to size the
+record from the gates. The TVR wire format requires 2 MHz.
 
 Mode 2 (transmit times and receive windows set in the mode file):
 
@@ -455,8 +469,8 @@ not start before the end of its pulse, the short window not end after the
 transmission of the long pulse, and the record not end after the shortest
 PRI (`setup_radar` and `radar_export_config` stop with a message). Both
 sub-pulses use LFM (1 MHz) or a phase code (1 us chips, P4 by default, from
-`inputs/phase_code.mat`) on the same 30 MHz IF and are separated only in
-time. The ADC records one continuous block from the start of the PRI to the
+the mode's phase-code file) on the same 30 MHz IF and are separated only in
+time. With automatic sizing the ADC records one continuous block from the start of the PRI to the
 end of the last receive window (the end of the long window, plus half the
 input span of a DDC sample when `rxEnd_s` is set), Tx leakage included. The
 DDC processes the whole block, and its output is then split: only the receive
@@ -467,7 +481,7 @@ interval, so that the leakage samples are never processed. The range cells of
 a sub-pulse are the echoes that lie whole inside its window: delays
 `rxStart_s - tTx_s` ... `rxEnd_s - tTx_s - width_s` (mode 2: short 4.35 -
 31.8 km, long 31.8 - 200 km, handover without a gap). The C receiver accepts
-DDC records longer than the configured one (for example the DDC output of the
+RDDC records longer than the configured one (for example the DDC output of the
 whole PRI) and takes only the receive windows out of them.
 
 **Manual DDC record** (`cfg.rx.manualDdc = true` in the mode file): the
@@ -476,19 +490,15 @@ PRI (`[]` = the automatic time, half the input span of a DDC sample, 3.0 us
 at 2 MHz, after the PRI start). `ddcT0_s` is rounded to the ADC sample grid
 (1/120 MHz) and may lie before the PRI start (e.g. 0: the ADC record then
 starts 3 us before it). The receive windows are taken out of the record as
-with the automatic one; a set `rxEnd_s` after the last DDC sample, or a
+with the automatic one; a set `rxEnd_s` after the last DDC sample (unless clipping is enabled), or a
 record that ends after the shortest PRI, stops with a message. The PRI header
 carries the time of the first DDC sample (`ddcT0_s`) and of the first ADC
 sample (`rxStart_s`); the exported configuration the record (`nDdc`, record
 `ddcRecord` = [manual, ddcT0_s]), which the C receiver prints at the start.
-Example: `nDdc = 1800`, `ddcT0_s = 0` gives the DDC samples at 0, 0.5, ...,
-899.5 us (automatic: 1770 samples from 3.0 us) and the same range cells.
-
-In modes 0 / 1 the short pulse covers 4.2 - 23.7 km and the long pulse 22.9 -
-80.6 km (the long pulse is blind up to c x 150 us / 2 = 22.5 km). The CFAR
-tests every range cell of a window (its range window is shifted inwards at
-the edges, see CFAR below), so the short pulse is tested up to the first
-long-pulse cell (handover at 22.9 km); its cells beyond that are only CFAR
+For example, mode 0 with RDDC, `nDdc = 1820` and `ddcT0_s = 0` extends
+through 909.5 us. In the dual TVR profile the nominal coverage is
+2.7–9.45 km on F1 and 9.45–100.05 km on F2. The CFAR tests the short
+pulse up to the first long-pulse cell. Any cells beyond that serve as CFAR
 training cells. `cfg.cfar.short` and `cfg.cfar.long` (`minRange_m`,
 `maxRange_m`) restrict the tested ranges of each sub-pulse further. The
 latest long-pulse start, and with it the instrumented range, is limited by
@@ -497,7 +507,7 @@ is too short for the filters and the CFAR window. The STC attenuates from the
 end of each pulse to the next transmission, as a function of the time since
 the end of the pulse (`cfg.rx.stc`), whatever the receive windows.
 
-Because both sub-pulses share the IF, the short-pulse echo of a target
+In the original dual LFM profile, the short-pulse echo of a target
 beyond 52.5 km also falls into the long-pulse window. The long-pulse matched
 filter does not match it, so it spreads over about 10 km of range, 30 - 52 km
 in front of the target, at up to about 24 dB below the target. The 2-D CFAR
@@ -678,13 +688,13 @@ there, at the same beam and Doppler, behind very strong far targets.
   channels up to the largest element number used (e.g. a DDC stream of 4
   channels); its raw video averages the DBF elements.
 * **Sidelobe canceller (SLC)** (`cfg.slc`, `radar_config.m`; off by
-  default): after the DBF, before the pulse compression. Every beam (the
+  default): after pulse compression of both the beam and auxiliary signals. Every beam (the
   main channel; the single element without DBF) gets the auxiliary elements
   subtracted with adaptive weights, `y_b = beam_b - w_b' * x_aux`. The
   weights of every beam and sub-pulse are estimated in every PRI from
-  **training samples** of its receive window and applied to the whole
-  window: the last `cfg.slc.trainCells` samples (default 128: the far end of
-  the window, where there is no clutter), or the samples whose range lies in
+  **compressed range cells** and applied across the range profile. Training
+  uses the last `cfg.slc.trainCells` valid cells (up to 128 by default)
+  or the cells within
   `cfg.slc.trainRange_m.<pulse> = [r1 r2]` (e.g. for the short pulse, whose
   window may end inside the clutter). `cfg.slc.algorithm`:
   * `'qrd-smi'` (default): least squares of the training samples of this
@@ -706,24 +716,14 @@ there, at the same beam and Doppler, behind very strong far targets.
   The weights applied are a smooth mean of the weights of about the last
   `cfg.slc.weightMemory_pri` PRIs (50; two exponential means of 25 PRIs one
   after the other). The auxiliary elements receive the clutter with the full
-  gain of an element: weights that change from PRI to PRI modulate it, and
-  the MTI and Doppler processing cannot cancel it. In the simulation (a
-  jammer 38 dB above the noise of an element, the hills of the default
-  terrain in the beam) the weights of every PRI gave 138 false plots over the
-  clutter, a first-order mean of 50 PRIs 51; the second-order mean none with
-  the jammer, and the loading above the noise none without a jammer (the
-  weights then fit the noise of the training samples). A longer memory
-  follows a jammer more slowly while the antenna turns past it (100 PRIs:
-  1.5 dB less SNR of a target near the jammer). The training samples must be
-  free of clutter: 256 samples at the end of the short-pulse window reach
-  into the clutter of the default terrain and the jammer is then cancelled by
-  only 20 instead of 38 dB (128: to 2 dB above the noise).
+  gain of an element. Weight changes can modulate the clutter, so choose a
+  training interval free of strong echoes.
   A strong target inside the training samples is partly cancelled too, and a
   jammer in the main beam of a beam cannot be cancelled without the target
   of that direction. `sidelobe_canceller.m`; the C receiver does the same in
   double precision (`sidelobe_canceller.c`; it equals MATLAB to 1e-6). The PPI shows
   the SLC output of the selected beam (display mode *SLC out*, only with the
-  SLC; *DBF out* is the output before the SLC, only with the DBF).
+  SLC). *MF out* shows the compressed beam immediately before cancellation.
 * **Noise jammers** (`cfg.jammer`, off by default): one value per jammer in
   every vector: effective radiated power `erp_W`, noise bandwidth
   `bandwidth_Hz` around `fc_Hz` (`[]` = `cfg.fc`), azimuth `az_deg`,
@@ -1173,7 +1173,7 @@ The PPI (`ppi_init.m`) is interactive, also while the simulation runs:
 | click on a plot or detection | pin its data tip (click again to remove it) |
 | keys `+` `-`, arrows | zoom, pan |
 | key `c` | remove the pinned data tips |
-| key `d` | next display mode (plots / detections / both / video / DBF out / SLC out / MF out; DBF out only with the DBF, SLC out only with the SLC) |
+| key `d` | next display mode (plots / detections / both / video / DBF out / MF out / SLC out; DBF out only with the DBF, SLC out only with the SLC) |
 | key space, *Pause display* button | pause/resume the display (the simulation continues; nothing new is drawn, also not in the range-Doppler tab, until Resume shows the newest data) |
 
 The figure opens maximized and has two tabs (buttons above the display;
@@ -1259,15 +1259,15 @@ The panel on the right has:
   sample per range bin has an exponential power distribution, so its noise
   floor is the 10th percentile + 9.77 dB. A target is a short arc in *MF
   out*, while in *DBF out* its uncompressed echo is spread over the pulse
-  length (22.5 km for the long pulse) and only a strong one stands out. The
+  length (8.7 km for the mode 0 long pulse) and only a strong one stands out. The
   profile is computed only while one of these modes is shown (display time);
   changing the mode or the beam starts an empty map. *SLC out* (only with
-  the sidelobe canceller, `cfg.slc.enable`): the same as *DBF out* after the
+  the sidelobe canceller, `cfg.slc.enable`): the same as *MF out* after the
   SLC, so the two show what the SLC removed (a jammer); *DBF out* is in the
   list only with the DBF (more than one DBF element). A start mode that is
   not in the list (`cfg.display.showMode`, `--ppi-show`) shows the plots.
   The video averages the DBF elements (`cfg.rx.nChannelsUsedDbf`).
-* **Beam**: the beam after the DBF of *DBF out*, *SLC out*, *MF out* and of the
+* **Beam**: the beam after the DBF of *DBF out*, *MF out*, *SLC out* and of the
   range-Doppler tab (start value `cfg.display.beam`, default 1).
 * show/hide of the short- and long-pulse data, the true targets, range
   rings, plot labels (range and velocity next to each plot), the antenna and
@@ -1297,11 +1297,10 @@ The panel on the right has:
   time per PRI of every block over the PRIs since the previous display
   update (the last line says over how many; a change such as a lower CFAR
   threshold shows at once instead of creeping into a mean since the start):
-  DBF, matched filter, MTI (clutter filter, with the CPI buffer), Doppler
+  DBF, Pulse compression, SLC (when enabled), MTI (clutter filter, with the CPI buffer), Doppler
   (FFT and non-coherent integration), CFAR of the selected method with the
   pruning and the detection reports, peak interpolation, plot extractor and
-  tracking (e.g. `Track 3D CV`; every label has at most 15 characters, so the
-  value column stays visible), then the
+  tracking (e.g. `Track 3D CV`), then the
   console output (progress lines) and the display (the PPI updates and the
   detection log they show), and their total, display included: in MATLAB
   everything runs in one thread, inside the PRI loop. `results.timing_us`
@@ -1471,123 +1470,78 @@ datagrams.
 
 The receiver PC can also be connected to a **VBDR board** that sends the DDC
 output in its own format and is set with ASCII commands (the format of the
-board's documentation, `Data_Structure.pptx`). `cfg.udp.format` of
+board's documentation, `VBDR_Network_Protocol_for_TVR.pdf`). `cfg.udp.format` of
 `radar_config.m` selects the stream of the simulator and of the receiver:
 `'rddc'` (default, the 64-byte header above) or `'vbdr'`.
 
 ### VBDR stream
 
-Every PRI is one **stream** of N UDP packets (little-endian). Packets
-1 ... N/2 carry the first half (CH1 and CH2), packets N/2+1 ... N the second
-half (CH3 and CH4). CH1 is the main channel, CH2 ... CH4 are the auxiliary
-channels J1 ... J3 (e.g. the auxiliary elements of the sidelobe canceller:
-`cfg.rx.nChannelsUsedDbf = 1`, `cfg.rx.nChannelsUsedSlc = [2 3 4]`). The
-simulator sends its first 4 elements (missing ones as zeros); with
-`'vbdr'` the element numbers of both lists must be 1 ... 4 (checked by
-`setup_radar` and the export).
+TVR sends two little-endian UDP datagrams per PRF to port **7121**
+(`cfg.udp.vbdr.port`, or an explicit `--port`). Each has an 80-byte header
+and a signed int16 payload. Allow IP fragmentation or use a suitable jumbo
+MTU. The receiver pairs matching frame numbers in either order. The frame
+counter advances once per PRI and wraps at 2^32. Incomplete frames and
+duplicate datagrams are discarded. The C receiver ignores frames whose IQ
+length, RF index or active phase code conflicts with the selected settings,
+including queued frames during a mode change.
 
-Every packet starts with a 28-byte label:
-
-| Bytes | Type | Field |
+| Mode | Channel 1, subchannel 0 (interleaved I,Q) | Channel 1, subchannel 1 (real IF) |
 |---|---|---|
-| 0-3 | uint32 | stream number (the simulator: the pulse number) |
-| 4-7 | uint32 | packet number (1 ... N) |
-| 8-11 | uint32 | packets per stream N |
-| 12-27 | 16 x char | ASCII `Loss=<n>`, zero padded: packets the sender lost so far |
+| 0 | 1939 complex samples, 7836 bytes total | 1200 samples, 2480 bytes total |
+| 1 | 2221 complex samples, 8964 bytes total | 600 samples, 1280 bytes total |
 
-Without the labels, the packets of a half joined give 32 uint16 **system
-parameters** followed by the samples:
-
-| Parameter | Field |
+| Byte offset | Header content (uint16 except frame number) |
 |---|---|
-| 1 | PRF number (the pulse number mod 65536) |
-| 2 | azimuth: 0 ... 65535 = 0 ... 360 deg |
-| 3 | N/A (test; 0) |
-| 4 | 0x5555 |
-| 5 | previous PRT [us] (the PRI before this one) |
-| 6 | current PRT [us] (this PRI) |
-| 7, 8 | N/A (test; 0) |
-| 9 ... 12 | Code1[0:63] (0) |
-| 13 ... 32 | Code2[0:319] (0) |
+| 0–3 | uint32 frame number, low word first |
+| 4–7 | Test words |
+| 8, 10 | Channel ID 1, subchannel ID 0 or 1 |
+| 12, 14 | Sample count, total datagram length including header in bytes |
+| 16, 18 | PRF number, azimuth (65536 units per turn) |
+| 20, 22, 24 | Test word, 0x5555 marker, previous PRT in us |
+| 26–31 | Test words |
+| 32, 34 | Code index, RF index |
+| 36–79 | Reserved |
 
-then int16 `CHa_I, CHa_Q, CHb_I, CHb_Q` of every DDC sample from the start
-of the DDC record (half 1: CH1, CH2; half 2: CH3, CH4). A half is
-64 + 8 nDdc bytes, cut into N/2 packets of `cfg.udp.vbdr.payloadBytes`
-bytes (the last one shorter, no padding). Both are set **per mode**
-(`modes/radar_config_mode_<k>.m`):
+The simulator sends zero for unused words and the low 16 bits of the
+pulse number for PRF number. The receiver estimates time from previous PRTs,
+frame gaps and the configured PRI sequence. Only element 1 supplies IQ.
+`cfg.rx.nChannelsUsedDbf = []` selects that channel in TVR mode. Use RDDC
+for multichannel beamforming and SLC. The IF channel is for spectroscopy.
+The simulator uses the first 10 or 5 us of the spectrum gate at 120 MHz
+(145 MHz LO, 100 or 200 kHz bin spacing). The subsequent noise gate is
+reserved in the PRI. No third datagram is defined. Compatible DDC files
+without a recorded `hdr.spectrum` replay with zero IF samples.
 
-```matlab
-cfg.udp.vbdr.payloadBytes = 1400;   % bytes of the half-stream per packet (after the label)
-cfg.udp.vbdr.nPackets     = 22;     % N = 2*ceil((64 + 8*nDdc)/payloadBytes), checked ([] = computed)
+To generate and receive a local stream, run the following in a receiver
+project with a CMake build. Start the last command in another terminal.
+For mode 1 apply `cfg.modes.active = 1; cfg = apply_radar_mode(cfg);` to
+both programs with `--set` during export and live simulation.
+
+```sh
+build/radar_export_config --set "cfg.udp.format='vbdr';" --out build/tvr.bin
+build/radar_receiver --config build/tvr.bin --ppi
+build/radar_live_sim --format vbdr --fidelity fast --set "cfg.ant.nElements=1;"
 ```
 
-Mode 0 and 1 (1770 DDC samples): 2 x 14224 bytes, N = 22; mode 2 (3556
-samples): N = 42.
-
-The stream does not carry the PRI time, the scan, the stagger position and
-the DDC layout of the RDDC header. The receiver derives them:
-
-* **PRI time**: the first stream at 0, then the sum of the PRTs (previous
-  PRT of every stream). Streams that never arrived (gaps of the stream
-  numbers) are estimated with the stagger sequence of the mode (or the last
-  PRT).
-* **scan number**: from the azimuth wrap (first scan 1).
-* **stagger position**: the current PRT in the PRIs of the stagger
-  (`priSequence_s` of the configuration file); scan-to-scan PRF: the PRF of
-  the scan.
-* **DDC rate, time of the first sample, receive intervals**: from the
-  configuration of the mode.
-
-The PRF number, the codes and `Loss=` are not used yet (the receiver prints
-the last `Loss=` at the end).
-
-MATLAB: `udp_make_vbdr.m` makes the packets (`udp_make_packets(hdr, I, Q, [], sys.vbdr, loss)`),
-`udp_send_pulse` sends them (`udp_sender_open(cfg.udp, sys.vbdr)`, done by
-`run_radar_sim`), `udp_receive_pulse(rx, 'vbdr')` is the reference receiver
-(its `hdr`: stream number, packets, loss, PRF number, azimuth, previous and
-current PRT, the parameters), `replay_ddc_udp(folder, 'format', 'vbdr')`
-replays DDC files as VBDR streams. C: `radar_stream_send --format vbdr`,
-`radar_live_sim`, the receiver (`--format`, default `cfg.udp.format` of the
-configuration file). `tests/test_vbdr.m` checks the packets and the
-settings.
+In MATLAB, set `cfg.udp.format = 'vbdr'` and `cfg.udp.enable = true` before
+`export_receiver_config(cfg)` and `run_radar_sim(cfg)`. The reference reader
+returns `[hdr,I,Q,spectrum] = udp_receive_pulse(rx,'vbdr')`. Replay with
+`replay_ddc_udp(folder,'format','vbdr')` or `radar_stream_send folder --format vbdr`.
 
 ### Board commands
 
-The board listens on `cfg.board.host:cfg.board.port` (real board
-192.168.100.17:5000) and answers to `cfg.board.pcHost:cfg.board.replyPort`
-(the receiver PC, 192.168.100.18:5100). The DDC stream goes to
-`cfg.udp.host:cfg.udp.port` (its own port). The commands are ASCII text
-with spaces:
+The TVR board (192.168.100.17, UDP 5000) replies to the sending endpoint.
+The simulator defaults to localhost. A write such as `CNTL W 0x02 0x1C`
+selects 178 MHz and echoes the command followed by ` Returned Value = 0x00000000`.
+Read it with `CNTL R 0x02 0x00`. The reply ends with `Returned Value = 0x0000001C`.
 
-| Command | Answer |
-|---|---|
-| write: `CNTL W 0x02 0x1C` | `CNTL W 0x02 0x1C Returned Value = 0x00000000` |
-| read: `CNTL R 0x02 0x00` | `CNTL R 0x02 0x00 Returned Value = 0x0000001C` (the value in the low byte) |
-
-| Address | Register | Value sent by the receiver |
+| Address | Register | TVR value |
 |---|---|---|
-| 0x00 | Radar_Mode | the radar mode 0 ... 7 |
-| 0x01 | Code_index | the phase code pair (1-based; both sub-pulses) |
-| 0x02 | F1_Freq | carrier of the short pulse - `cfg.fcMin_Hz`, in MHz (0 ... 255) |
-| 0x03 | F2_Freq | carrier of the long pulse - `cfg.fcMin_Hz`, in MHz |
-| 0x05 | PRF_index | the stagger pattern (`cfg.prf.staggerSet`, 1-based) |
-| 0x28 | Operation_Mode | 1 ... `cfg.board.nOperationModes` (one value for all modes) |
-| 0x29 ... 0x2C | STC_Main, STC_J1, STC_J2, STC_J3 | 1 ... `cfg.board.stcOptions` of the mode |
-| 0x2D ... 0x30 | Gain_Main, Gain_J1, Gain_J2, Gain_J3 | 1 ... `cfg.board.gainOptions` of the mode |
-| 0x31 | Ext_Trig | (a command function of the receiver, no control in the PPI) |
-| 0x32 | RPM (simulator only) | the rotation speed [rev/min], only with `cfg.board.sendRpm = true` |
-
-The meaning of the operation mode, STC and gain options is not defined yet:
-the receiver sends the option number and does not change its processing.
-With `cfg.udp.format = 'vbdr'` the carriers of the sub-pulses of every mode
-must be whole MHz in `cfg.fcMin_Hz ... cfg.fcMax_Hz` (at most 255 MHz
-apart; default 150 ... 200 MHz).
-
-Configuration (`radar_config.m`): `cfg.fcMin_Hz`, `cfg.fcMax_Hz`,
-`cfg.board.host`, `port`, `pcHost`, `replyPort`, `timeout_s` (0.5),
-`retries` (1), `sendRpm`, `nOperationModes`, `operationMode`; per mode:
-`cfg.board.stcOptions`, `stc`, `gainOptions`, `gain` (4 numbers each: Main,
-J1, J2, J3).
+| 0x00 | Radar_Mode | 0 dual, 1 single |
+| 0x01 | Code_index | 0–3, phase-code pair minus one (0 for LFM) |
+| 0x02 | RF_Frequency | 0–50, common carrier in whole MHz minus 150 |
+| 0x05 | PRT_index | 0–3, stagger set minus one (0 for fixed PRI) |
+| 0x28 | Operation_Mode | 0 operational, 1 simulation |
 
 **The simulator as the board.** `run_radar_sim` (with `cfg.udp.enable` and
 `'vbdr'`), `replay_ddc_udp(..., 'format', 'vbdr')`, `radar_stream_send
@@ -1595,14 +1549,16 @@ J1, J2, J3).
 command, keep the written values (a read returns them; they start with the
 settings of the simulation) and answer like the board. `run_radar_sim`,
 `replay_ddc_udp` and `radar_stream_send` do not change their data: after
-another mode in the receiver, run them again in that mode (else the
-receiver ignores the PRIs whose layout differs, or processes them with the
-wrong settings). `radar_live_sim` changes its simulation with the commands
+selecting another mode on the receiver, run them again with matching
+settings. The receiver discards TVR frames with an incompatible record
+length, carrier or phase code. `radar_live_sim` changes its simulation with the commands
 (below).
 
 ### Radar Settings of the PPI
 
-The tab *Controls* of the C receiver's PPI has, below *Logging*, the
+TVR exposes only the five registers above. The additional simulator
+settings described here apply to RDDC. The tab *Controls* of the C
+receiver's PPI has, below *Logging*, the
 section **Radar Settings**: the dropdowns Radar Mode (the modes of
 `cfg.modes.available`), Phase Code (off when the mode has no phase-coded
 sub-pulse), Stagger Pattern (off without a staggered PRF), RPM (the
@@ -1702,8 +1658,11 @@ budget.
 | Test | What it checks |
 |---|---|
 | `test_snr_budget(mode, pulse, type, nElements, ddcRate, compression)` | measured vs. expected SNR after each block (LFM or P4 with its matched or mismatch filter, 1 or 48 elements, 2 or 4 MHz DDC output); the noise power of every block is the mean over the pulses of the CPI (after the Doppler processing: over the Doppler bins outside the MTI notch) |
-| `test_phase_code` | phase codes from the file, matched and mismatch filters: the default file with the code / mismatch pairs 1 ... 4 per sub-pulse (code agility, `availableCodes` = [1 2 3 4]), every pair on the target cell with lower sidelobes than its matched filter, another code through the filter of the selected one at least 8 dB down; a target through the whole chain lands on its range cell with both (2 and 4 MHz), the mismatch filter has lower sidelobes and less than 1.5 dB loss; a user filter at the DDC rate; 3x mismatch filters: the same DDC output and range cells as the matched filter, targets near the edges of both receive intervals on their cells with lower sidelobes; `run_radar_sim` with default and 3x mismatch filters gives the right plot; the C core test passes with both exported mismatch configurations |
+| `test_phase_code` | phase codes from the file, matched and mismatch filters: the default file with the code / mismatch pairs 1 ... 4 per sub-pulse (code agility, `availableCodes` = [1 2 3 4]), every pair on the target cell with lower sidelobes than its matched filter, cross-code rejection for both the original and the shorter TVR codes; a target through the whole chain lands on its range cell with both (2 and 4 MHz), the mismatch filter has lower sidelobes and less than 1.5 dB loss; a user filter at the DDC rate; 3x mismatch filters: the same DDC output and range cells as the matched filter, targets near the edges of both receive intervals on their cells with lower sidelobes; `run_radar_sim` with default and 3x mismatch filters gives the right plot; the C core test passes with both exported mismatch configurations |
 | `test_udp_stream` | the DDC output of a PRI sent over UDP to localhost is received bit-exact, with its header |
+| `test_vbdr` | TVR header bytes, both channels, mode changes, frame rollover, UDP loopback and recording replay |
+| `test_tvr_generation` | onset and frequency of the late echo at the real IF gate in both modes, with the C generator when built |
+| `test_board` | TVR register addresses, valid ranges and command replies |
 | `test_ddc_replay` | a short run saves only the DDC files (no raw data); `replay_ddc_udp` sends them to localhost bit-exact, with the PRI timing (median delay below 10 % of the PRI); when built, the C sender `radar_stream_send` sends them (saved with `-v6` and `-v7`) bit-exact as well |
 | `test_generate_ddc` | `generate_ddc_files`: without noise its DDC files equal those of `run_radar_sim` bit by bit (2 and 4 MHz, header included); with noise a pulse gives the same file whatever other pulses are generated (order and number of workers do not matter) |
 | `test_short_pulse_ghost` | a strong target at 65 km is detected, and its short-pulse echo in the long window gives no ghost plot |
@@ -1715,7 +1674,7 @@ budget.
 | `test_scenarios(scenario, ...)` | several scans (default 3, 48 elements, fixed PRF, terrain clutter) of the `'six'`, `'challenge'` or `'random'` scenario through `run_radar_sim`, with the simulated sectors around every look at every target. A target is expected in a scan unless it is at a blind speed, has less than 3 dB of SNR margin, is out of range or lies in the CFAR window of a stronger (or nearly as strong) target of the same pulse; it must give plots in all expected scans but one and, with enough scans, a confirmed track (not required above the DBF beams, 40 deg, for a 3-D track, or for a crosser faster than 15 deg per scan); at most 2 false plots per scan, no false confirmed track, no ADC overload; a maneuvering target (more than 2 m/s^2: C11 - C13) needs its track only with the PMBM tracker; options: `'prf'`, `'terrain'` (`'uniform'`, `'regions'`, `'off'`), `'cnrOffset'`, `'gainOffset'`, `'nElements'`, `'seed'`, `'method'` (`'ekf'`, `'pmbm'`) |
 | `test_multi_scan(mode, nScans, buildDir, replayOnly, trackMethod, cfarType)` | several scans of the six-target scenario through the C receiver (DDC files, `radar_stream_send`): every PRI received, a confirmed track on every target not at a blind speed, no confirmed false track, at most 2 false plots per scan; `replayOnly` processes the recording of an earlier run again, also with another tracker (`'ekf'`, `'pmbm'`) or CFAR detector |
 | `test_processing_options` | the windows of `window_function.m` (Chebyshev and Kaiser equal `chebwin` / `kaiser`, the peak sidelobe level and mainlobe of every window, the non-uniform evaluation equals the uniform window at uniform positions, unknown names refused for range, Doppler and NUFFT); the range window of the LFM matched filter (Taylor, Chebyshev lower the range sidelobes); the NUFFT of the staggered PRF (a flat noise floor of 1 in every bin for every stagger phase, the bins equal the direct non-uniform DFT, a target at +250 m/s in its own bin where the de-interleaved rows fold it, the notch bin at zero velocity, none on a grid without it); `cfg.rx.nChannelsUsedDbf` (elements 1:4 and [3 10 17 40] of 48: the columns of these elements with unit noise gain; one element: no DBF; 0, 49, repeated or fractional numbers refused), the old `cfg.rx.nChannelsUsed` refused, `cfg.rx.nChannelsUsedSlc` (an element in both lists, the SLC without auxiliary elements refused) |
-| `test_slc` | the sidelobe canceller: `sidelobe_canceller.m` on synthetic data (a 30 dB jammer cancelled to within 1 dB of the noise by QRD-SMI, QRD-RLS and NLMS, a target outside the training samples kept, without a jammer less than 0.5 dB more noise, QRD-SMI equal to the QRD-RLS Givens rotations with lambda 1, two jammers); the jammer model (its power over the noise of an element as the run summary predicts, the azimuth pattern, the phase step from element to element); `radar_generate_ddc` and `radar_live_sim` (full and fast) the same power and phase as MATLAB; the C receiver on the DDC files of `run_radar_sim` with the jammer: its logged DBF and SLC outputs equal MATLAB's for every algorithm; the display modes (*DBF out* only with the DBF, *SLC out* only with the SLC); one main element with an SLC; (not `test_slc(true)`) a weak target behind the elevation sidelobe of a jammer with the hills of the terrain in the beam: detected without the jammer, missed with it, with every SLC algorithm detected again within 3 dB and no false plot over the clutter; the SLC without a jammer: no false plot |
+| `test_slc` | the sidelobe canceller: `sidelobe_canceller.m` on synthetic data (a 30 dB jammer cancelled to within 1 dB of the noise by QRD-SMI, QRD-RLS and NLMS, a target outside the training samples kept, without a jammer less than 0.5 dB more noise, QRD-SMI equal to the QRD-RLS Givens rotations with lambda 1, two jammers); the jammer model (its power over the noise of an element as the run summary predicts, the azimuth pattern, the phase step from element to element); `radar_generate_ddc` and `radar_live_sim` (full and fast) the same power and phase as MATLAB; the C receiver on the DDC files of `run_radar_sim` with the jammer: its logged DBF, pulse compression and SLC outputs equal MATLAB's for every algorithm; the display modes (*DBF out* only with the DBF, *SLC out* only with the SLC); one main element with an SLC; (not `test_slc(true)`) a weak target behind the elevation sidelobe of a jammer with the hills of the terrain in the beam: detected without the jammer, missed with it, with every SLC algorithm detected again within 3 dB and no false plot over the clutter; the SLC without a jammer: no false plot |
 | `test_cfar` | the five CFAR detectors (CA, GO, SO, OS, CE) with the three windows on exponential noise: false alarm rate 1e-3 in the interior (CA also at the range edges, the shifted window; GO / SO edges reported), targets in the first and last range cell detected, only the tested range interval is tested, the noise estimate equals the statistic computed directly from the (shifted) window, also when the whole tested interval lies within the edge cells; OS and CE testing only the local maxima gives the same local maxima as testing every cell; `cfar_pfa` against the single-look closed forms of CA, GO, SO and OS, and for CE (the censored mean of the exponential order statistics) within 0.2 % |
 | `test_tracker_pmbm` | PMBM tracker with IMM-UKF on synthetic plots (target positions from `target_state`, plots at the antenna looks, errors of `cfg.track`, folded radial velocity), 3-D and 2-D, against the EKF on the same plots: six targets with 8 false plots per scan (fixed and staggered PRF): one confirmed track per target, no false track; a 4 deg/s turn: one track, smaller position error than the EKF, CT dominant in the turn; a 6 m/s^2 acceleration: one track, CA dominant, smaller velocity error than the EKF; Pd 0.7 with 30 false plots per scan: every target detected in the last 3 scans tracked, at most one false track; two targets 200 m apart and two crossing targets: no merge, no swap; track termination after the missed scans; speed gate; the 13 challenge targets with detections from the SNR budget: every target detected in the last 3 scans tracked, no false track |
 | `test_tracker` | EKF tracker on synthetic plots of the six targets over 5 scans with false plots, 3-D and 2-D, CV and CA, with and without the radial velocity: one confirmed track per target, close to it, no false track; the radial velocity lowers the velocity error after two scans; staggered PRF (folded plot velocities): the track radial velocity is unfolded; GNN with two targets 200 m apart (nearest neighbour would merge them); CA against CV on a target accelerating at 4 m/s^2; when built, the C tracker gives the same track updates |
@@ -1725,7 +1684,7 @@ budget.
 | `test_generate_ddc_c` | the C program `radar_generate_ddc` against `generate_ddc_files.m`: equal files without noise (2 / 4 MHz, other carriers, long pulse off, phase codes, radar mode 2 with its transmit times and receive windows), equal clutter with fixed reflectivities, the same power of random clutter and noise, reproducible with any number of threads, the six targets generated in C detected by the C receiver |
 | `test_mti_fir` | clutter filter option: the FIR file instead of [1 -2 1], CPI - (L - 1) outputs, deeper notch than the canceller, flat noise floor after the noise gain of every bin, one row for every stagger position or one row per position, invalid files refused, `mtiCoeffs` and `mtiType` exported |
 | `test_c_receiver(mode, ..., cfarMethod, cfarType, trackMethod, radarMode, overrides)` | the six-target scenario streamed over UDP to the C receiver (`radar_receiver_<os>/`) with the given PRF mode (`'fixed'`, `'staggered'`, `'scan2scan'`), CFAR window, detector, tracker, radar mode (default 1; 2: short pulse at 11 us, set receive windows) and further settings (`overrides`, e.g. a stagger pair, phase codes and a manual DDC record): its plots and track updates must match MATLAB; the recorded stream is replayed to check repeatability and speed |
-| `test_modes` | radar modes: the defaults (modes 0, 1, 2, mode 0 active); another mode, all 8 modes 0 ... 7 set up, mode 7 with only the long pulse; invalid modes (more than 8, numbers above 7, the removed `subMode` / `singlePulse`) and phase-code chips shorter than a DDC sample refused; the scan-to-scan PRF (settings per PRF, schedule, header, a target in two scans); `cfg.cfar.maxPfa`; every mode file sets the same settings (the whole processing chain) and `radar_config.m` none; `apply_radar_mode` replaces changed settings; a mode of its own with another CFAR, tracker, model, Doppler window, stagger file, CPI and STC gives exactly these; mode 2: the DDC samples of the receive windows lie in them, the range cells follow from the windows and transmit times (no gap at the handover), the PRI header carries the windows, invalid windows refused, a simulation finds a target in each window at its true range and velocity; the Doppler windows (Hann, Blackman, rectangular) and their MTI notch widths; the manual DDC record (1800 samples from 0 us: sizes, first sample on the ADC grid, header, the same range cells, a simulation with a target in each window, invalid settings refused); code agility (every `codeIndex` of `availableCodes` selects its pair, default the first, more available pairs rebuild the default file with the first pairs unchanged, files of its own with one pair or pairs 2 and 7; a `codeIndex` not available, an available pair missing from the file, an invalid list and the removed `maxCodes` refused); stagger pairs (every `staggerSet` of `availableStaggerSets` selects its T and w with length(T) rows, default the first; an available pair missing, w without length(T) rows, an invalid list and the removed `maxStaggerSets` refused; a bad pair the mode may not use does not matter); the time-varying MTI weights (each output with the row of its oldest pulse, 32 dB less residue than [1 -2 1] on slow clutter); the rotation speed (every `rpm` of `availableRpm` sets the rotation rate and CPI length, default the first, every mode file sets both; an `rpm` not available and invalid lists refused) |
+| `test_modes` | radar modes: the defaults (modes 0, 1, 2, mode 0 active); another mode, all 8 modes 0 ... 7 set up, mode 7 with only the long pulse; invalid modes (more than 8, numbers above 7, the removed `subMode` / `singlePulse`) and phase-code chips shorter than a DDC sample refused; the scan-to-scan PRF (settings per PRF, schedule, header, a target in two scans); `cfg.cfar.maxPfa`; every mode file sets the same settings (the whole processing chain) and `radar_config.m` none; `apply_radar_mode` replaces changed settings; a mode of its own with another CFAR, tracker, model, Doppler window, stagger file, CPI and STC gives exactly these; mode 2: the DDC samples of the receive windows lie in them, the range cells follow from the windows and transmit times (no gap at the handover), the PRI header carries the windows, invalid windows refused, a simulation finds a target in each window at its true range and velocity; the Doppler windows (Hann, Blackman, rectangular) and their MTI notch widths; the manual DDC record (1820 samples from 0 us: sizes, first sample on the ADC grid, header, the same range cells, a simulation with a target in each window, invalid settings refused); code agility (every `codeIndex` of `availableCodes` selects its pair, default the first, more available pairs rebuild the default file with the first pairs unchanged, files of its own with one pair or pairs 2 and 7; a `codeIndex` not available, an available pair missing from the file, an invalid list and the removed `maxCodes` refused); stagger pairs (every `staggerSet` of `availableStaggerSets` selects its T and w with length(T) rows, default the first; an available pair missing, w without length(T) rows, an invalid list and the removed `maxStaggerSets` refused; a bad pair the mode may not use does not matter); the time-varying MTI weights (each output with the row of its oldest pulse, 32 dB less residue than [1 -2 1] on slow clutter); the rotation speed (every `rpm` of `availableRpm` sets the rotation rate and CPI length, default the first, every mode file sets both; an `rpm` not available and invalid lists refused) |
 
 Results of this revision (Octave 8.4, 4 vCPUs): `test_new_options`,
 `test_tracker_tomht` (every case; the C TOMHT tracker equals MATLAB in all

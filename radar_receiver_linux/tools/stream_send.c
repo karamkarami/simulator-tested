@@ -2,11 +2,11 @@
  * stream_send.c - sends recorded DDC data over UDP with the real PRI timing,
  * to test the receiver in real time without the MATLAB simulator.
  *
- *   radar_stream_send SOURCE [--host 127.0.0.1] [--port 50000] [--speed 1.0] [--loops 1]
+ *   radar_stream_send SOURCE [--host 127.0.0.1] [--port N] [--speed 1.0] [--loops 1]
  *                     [--payload 1400] [--spread 0] [--no-gaps] [--catch-up]
  *                     [--queue 256] [--timing-csv FILE] [--quiet]
- *                     [--format rddc|vbdr] [--vbdr-payload 1400]
- *                     [--board-port 5000] [--board-reply HOST:PORT] [--no-board]
+ *                     [--format rddc|vbdr]
+ *                     [--board-port 5000] [--no-board]
  *
  * SOURCE is either
  *   - a folder of DDC files ddc_<n>.mat (run_radar_sim with cfg.io.saveDdc = true,
@@ -34,11 +34,11 @@
  * so the receiver sees one long stream. --timing-csv writes the scheduled
  * and real send time of every PRI.
  *
- * --format vbdr: the DDC files are sent as the stream of the VBDR board (udp_make_vbdr.m: per PRI
- * one stream of N packets with a 28-byte label, the first 4 channels, --vbdr-payload bytes per
- * packet; README "VBDR stream and board control"); a recorded VBDR stream is sent as it is. The
- * sender then also answers the board commands of the receiver (listens on --board-port, answers
- * to --board-reply, default 127.0.0.1:5100; every command is printed; --no-board: not).
+ * --format vbdr: TVR frames on UDP port 7121 (RDDC: 50000). DDC files use
+ * the first I/Q channel and hdr.spectrum (zeros when absent). A recorded
+ * TVR frame uses the next frame's previous PRT for its playback interval.
+ * --board-port listens for TVR commands and answers the sender unless
+ * --no-board is set.
  */
 #if defined(_WIN32)
 #  ifndef _CRT_SECURE_NO_WARNINGS
@@ -144,6 +144,7 @@ typedef struct {
     uint32_t      *len;         /* length of every datagram                     */
     int            lenCap, nPkt;
     uint32_t       pulse;
+    int            prtIndex;    /* PRT register when available in a DDC file   */
     double         time_s, pri_s;
 } Pri;
 
@@ -169,7 +170,6 @@ typedef struct {
     const char *path;
     int       payload;
     int       vbdr;             /* the VBDR stream (--format vbdr)              */
-    int       vbdrPayload;
     /* folder */
     char    **files;
     int       nFiles, next;
@@ -181,12 +181,12 @@ typedef struct {
     int       havePending;
     /* loops: pulse numbers and times continue */
     int       loops, loop;
-    uint32_t  pulseOffset, lastPulse;
+    uint32_t  pulseOffset, firstPulse, lastPulse;
     double    timeShift, t0, lastTime, lastPri;
     int       haveT0;
     /* recorded VBDR stream: the PRI times from the PRTs */
     int       vbdrHave;
-    double    vbdrTime, vbdrCur;
+    double    vbdrTime;
 } Source;
 
 static int source_open(Source *s, const char *path, int payload, int loops, char *err, size_t errLen)
@@ -228,18 +228,18 @@ static long read_datagram(FILE *f, unsigned char *buf)
 
 static int is_rddc(const unsigned char *d, uint32_t len) { return len >= 64 && get_u32(d) == RDDC_MAGIC; }
 
-/* A packet of the VBDR stream: a label with a valid packet number and count. */
-static int is_vbdr(const unsigned char *d, uint32_t len)
+/* TVR gives the PRT before this frame in microseconds. It can be zero
+ * on startup, so use the last valid interval in that case. */
+static double previous_prt(const Source *s, const unsigned char *d)
 {
-    if (len <= 28) return 0;
-    const uint32_t k = get_u32(d + 4), n = get_u32(d + 8);
-    return n >= 2 && n % 2 == 0 && k >= 1 && k <= n;
+    const unsigned us = vbdr_get16(d + 24);
+    return us ? us * 1e-6 : s->lastPri;
 }
 
 /* The first packet of a PRI of the source format: its key (pulse / stream number). */
 static int is_ours(const Source *s, const unsigned char *d, uint32_t len)
 {
-    return s->vbdr ? is_vbdr(d, len) : is_rddc(d, len);
+    return s->vbdr ? vbdr_valid(d, len) : is_rddc(d, len);
 }
 static uint32_t pulse_of(const Source *s, const unsigned char *d) { return s->vbdr ? get_u32(d) : get_u32(d + 4); }
 
@@ -265,11 +265,12 @@ static int next_recorded(Source *s, Pri *p, char *err, size_t errLen)
             if (n < 0) break;
             d = p->data + used;
             len = (uint32_t)n;
+            if (s->vbdr && !vbdr_valid(d, len)) continue;   /* ignore unrelated traffic */
             if (have && is_ours(s, d, len) && pulse_of(s, d) != p->pulse) {   /* next PRI begins */
                 memcpy(s->pending, d, len);
                 s->pendingLen = len;
                 s->havePending = 1;
-                p->pri_s = s->vbdr ? s->vbdrCur : header_time(d) - p->time_s;
+                p->pri_s = s->vbdr ? previous_prt(s, d) : header_time(d) - p->time_s;
                 return 1;
             }
         }
@@ -279,24 +280,28 @@ static int next_recorded(Source *s, Pri *p, char *err, size_t errLen)
         if (is_ours(s, d, len) && !have) {
             have = 1;
             p->pulse = pulse_of(s, d);
-            if (s->vbdr) {                            /* the time: the sum of the PRTs */
-                p->time_s = s->vbdrHave ? s->vbdrTime + s->vbdrCur : 0;
+            if (s->vbdr) {                            /* estimate skipped PRIs with the last known interval */
+                const uint32_t step = p->pulse + s->pulseOffset - s->lastPulse;
+                const uint32_t gap = step > 1 && step < 0x80000000u ? step - 1 : 0;
+                p->time_s = s->vbdrHave ? s->vbdrTime + gap * s->lastPri + previous_prt(s, d) : 0;
                 s->vbdrHave = 1;
                 s->vbdrTime = p->time_s;
             } else {
                 p->time_s = header_time(d);
             }
         }
-        if (s->vbdr && is_vbdr(d, len) && get_u32(d + 4) == 1 && len >= 28 + 12) {   /* PRTs of the stream */
-            const double cur = (d[28 + 10] | d[28 + 11] << 8) * 1e-6;
-            if (cur > 0) s->vbdrCur = cur;
-        }
         p->len[p->nPkt++] = len;
         used += len;
     }
-    if (p->nPkt == 0) return 0;
+    if (p->nPkt == 0) {
+        if (s->vbdr && !s->vbdrHave) {
+            snprintf(err, errLen, "no valid TVR VBDR datagrams in %s", s->path);
+            return -1;
+        }
+        return 0;
+    }
     if (!have) p->time_s = s->lastTime;               /* only foreign datagrams */
-    p->pri_s = s->lastPri;                            /* last PRI of the file */
+    p->pri_s = s->vbdr ? previous_prt(s, p->data) : s->lastPri;    /* no following header */
     return 1;
 oom:
     snprintf(err, errLen, "out of memory");
@@ -309,19 +314,13 @@ static int next_file(Source *s, Pri *p, char *err, size_t errLen)
     size_t bytes;
     if (s->next >= s->nFiles) return 0;
     if (ddc_load(s->files[s->next++], &s->ddc, err, errLen)) return -1;
-    if (s->vbdr) {
-        const int n = ddc_vbdr_count(s->ddc.nSamples, s->vbdrPayload, &bytes);
-        if (pri_reserve(p, bytes, n)) {
-            snprintf(err, errLen, "out of memory");
-            return -1;
-        }
-        p->nPkt = ddc_make_vbdr(&s->ddc, s->vbdrPayload, 0, p->data, p->len);
-        p->pulse = s->ddc.pulseNumber;
-        p->time_s = s->ddc.time_s;
-        p->pri_s = s->ddc.pri_s;
-        return p->nPkt > 0 ? 1 : -1;
+    const int n = s->vbdr ? ddc_vbdr_count(s->ddc.nSamples, &bytes)
+                          : ddc_datagram_count(&s->ddc, s->payload, &bytes);
+    if (s->vbdr && !vbdr_ddc_ok(s->ddc.nSamples, s->ddc.ddcFs_Hz, s->ddc.ddcT0_s)) {
+        snprintf(err, errLen, "%s: TVR needs %d or %d baseband samples at 2 MHz starting at -62.75 or -42.75 us",
+                 s->files[s->next - 1], VBDR_DUAL_IQ, VBDR_SINGLE_IQ);
+        return -1;
     }
-    const int n = ddc_datagram_count(&s->ddc, s->payload, &bytes);
     if (n > 65535) {                                  /* the packet index and count are 16-bit */
         snprintf(err, errLen, "%d datagrams per PRI with --payload %d (at most 65535): use a larger payload",
                  n, s->payload);
@@ -331,8 +330,14 @@ static int next_file(Source *s, Pri *p, char *err, size_t errLen)
         snprintf(err, errLen, "out of memory");
         return -1;
     }
-    p->nPkt = ddc_make_datagrams(&s->ddc, s->payload, p->data, p->len);
+    p->nPkt = s->vbdr ? ddc_make_vbdr(&s->ddc, p->data, p->len)
+                      : ddc_make_datagrams(&s->ddc, s->payload, p->data, p->len);
+    if (s->vbdr && !p->nPkt) {
+        snprintf(err, errLen, "%s: invalid TVR channel data, spectrum length or system parameter", s->files[s->next - 1]);
+        return -1;
+    }
     p->pulse = s->ddc.pulseNumber;
+    p->prtIndex = s->ddc.prtIndex;
     p->time_s = s->ddc.time_s;
     p->pri_s = s->ddc.pri_s;
     return 1;
@@ -347,17 +352,19 @@ static int source_next(Source *s, Pri *p, char *err, size_t errLen)
         if (r == 1) break;
         if (++s->loop >= s->loops) return 0;
         /* next loop: start again, continue the pulse numbers and the time */
-        s->pulseOffset = s->lastPulse;
+        s->pulseOffset = s->vbdr ? s->lastPulse + 1 - s->firstPulse : s->lastPulse;
         s->timeShift = s->lastTime + s->lastPri - s->t0;
         if (s->folder) {
             s->next = 0;
         } else {
             rewind(s->f);
             s->havePending = 0;
+            s->vbdrHave = 0;
         }
     }
     if (!s->haveT0) {
         s->t0 = p->time_s;
+        s->firstPulse = p->pulse;
         s->haveT0 = 1;
     }
     if (s->loop > 0) {                                 /* rewrite the headers of later loops */
@@ -366,8 +373,9 @@ static int source_next(Source *s, Pri *p, char *err, size_t errLen)
         size_t off = 0;
         for (int i = 0; i < p->nPkt; off += p->len[i++]) {
             unsigned char *d = p->data + off;
-            if (s->vbdr) {                             /* the stream number of the label */
-                if (is_vbdr(d, p->len[i])) put_u32(d, get_u32(d) + s->pulseOffset);
+            if (s->vbdr) {                             /* both TVR datagrams carry the frame and PRF numbers */
+                vbdr_put32(d, get_u32(d) + s->pulseOffset);
+                vbdr_put16(d + 16, (uint16_t)(vbdr_get16(d + 16) + s->pulseOffset));
                 continue;
             }
             if (!is_rddc(d, p->len[i])) continue;
@@ -478,16 +486,16 @@ static void usage(void)
     fprintf(stderr,
             "usage: radar_stream_send SOURCE [--host H] [--port N] [--speed X] [--loops N] [--payload BYTES]\n"
             "                         [--spread F] [--no-gaps] [--catch-up] [--queue N] [--timing-csv FILE] [--quiet]\n"
-            "                         [--format rddc|vbdr] [--vbdr-payload BYTES] [--board-port N]\n"
-            "                         [--board-reply HOST:PORT] [--no-board]\n"
+            "                         [--format rddc|vbdr] [--board-port N]\n"
+            "                         [--no-board]\n"
             "  SOURCE: a folder of ddc_<n>.mat files (cfg.io.saveDdc) or a stream recorded with radar_receiver --record\n");
 }
 
 int main(int argc, char **argv)
 {
-    const char *path = NULL, *host = "127.0.0.1", *timingCsv = NULL, *format = NULL, *boardReply = "127.0.0.1:5100";
-    int vbdrPayload = 1400, boardPort = 5000, noBoard = 0;
-    int port = 50000, loops = 1, payload = 1400, queue = 256, keepGaps = 1, catchUp = 0, quiet = 0;
+    const char *path = NULL, *host = "127.0.0.1", *timingCsv = NULL, *format = NULL;
+    int boardPort = 5000, noBoard = 0, vbdrPort = VBDR_PORT;
+    int port = 0, loops = 1, payload = 1400, queue = 256, keepGaps = 1, catchUp = 0, quiet = 0;
     double speed = 1.0, spread = 0.0;
     for (int i = 1; i < argc; i++) {
         const char *a = argv[i];
@@ -503,9 +511,7 @@ int main(int argc, char **argv)
         else if (!strcmp(a, "--catch-up")) catchUp = 1;
         else if (!strcmp(a, "--quiet")) quiet = 1;
         else if (!strcmp(a, "--format") && i + 1 < argc) format = argv[++i];
-        else if (!strcmp(a, "--vbdr-payload") && i + 1 < argc) vbdrPayload = atoi(argv[++i]);
         else if (!strcmp(a, "--board-port") && i + 1 < argc) boardPort = atoi(argv[++i]);
-        else if (!strcmp(a, "--board-reply") && i + 1 < argc) boardReply = argv[++i];
         else if (!strcmp(a, "--no-board")) noBoard = 1;
         else if (a[0] != '-' && !path) path = a;
         else { usage(); return 2; }
@@ -528,6 +534,9 @@ int main(int argc, char **argv)
             if (!strcmp(setting->str, "rddc")) format = "rddc";
             if (!strcmp(setting->str, "vbdr")) format = "vbdr";
         }
+        const MValue *vp = mvalue_get(cfg, "udp.vbdr.port");
+        if (vp && vp->type == MV_NUM && vp->rows == 1 && vp->cols == 1 && vp->re[0] >= 1 && vp->re[0] <= 65535)
+            vbdrPort = (int)vp->re[0];
         mvalue_free(cfg);
         if (!format) {
             fprintf(stderr, "cfg.udp.format must be 'rddc' or 'vbdr'\n");
@@ -539,10 +548,8 @@ int main(int argc, char **argv)
         return 2;
     }
     const int vbdr = !strcmp(format, "vbdr");
-    if (vbdrPayload < 2 || vbdrPayload > 65479) {
-        fprintf(stderr, "--vbdr-payload must be 2 ... 65479 bytes\n");
-        return 2;
-    }
+    if (!port) port = vbdr ? vbdrPort : 50000;
+    if (port < 1 || port > 65535) { fprintf(stderr, "--port must be 1 ... 65535\n"); return 2; }
     if (queue < 2) queue = 2;
     if (spread < 0) spread = 0;
     if (spread > 1) spread = 1;
@@ -554,19 +561,7 @@ int main(int argc, char **argv)
         return 1;
     }
     src.vbdr = vbdr;
-    src.vbdrPayload = vbdrPayload;
     BoardSim *board = NULL;                          /* VBDR: answer the board commands */
-    if (vbdr && !noBoard) {
-        char replyHost[128];
-        int replyPort = 5100;
-        snprintf(replyHost, sizeof replyHost, "%s", boardReply);
-        char *colon = strrchr(replyHost, ':');
-        if (colon) { *colon = 0; replyPort = atoi(colon + 1); }
-        uint8_t regs[256] = { 0 };
-        board = board_sim_open(boardPort, replyHost, replyPort, regs, 1, err, sizeof err);
-        if (!board) fprintf(stderr, "warning: the board commands are not answered: %s\n", err);
-    }
-
 #ifdef _WIN32
     WSADATA wsa;
     WSAStartup(MAKEWORD(2, 2), &wsa);
@@ -603,6 +598,20 @@ int main(int argc, char **argv)
     if (rd.failed) {
         fprintf(stderr, "%s\n", rd.err);
         return 1;
+    }
+    if (vbdr && !noBoard && rd.count) {
+        /* Start the register image from the first datagram even when the
+         * recording begins with the real IF channel. */
+        const unsigned char *d = rd.slots[0].data;
+        const int n = vbdr_get16(d + 12);
+        uint8_t regs[256] = { 0 };
+        regs[0] = (uint8_t)(n == VBDR_SINGLE_IQ || n == VBDR_SINGLE_IF);
+        regs[1] = (uint8_t)vbdr_get16(d + 32);
+        regs[2] = (uint8_t)vbdr_get16(d + 34);
+        regs[5] = (uint8_t)rd.slots[0].prtIndex;
+        regs[0x28] = 1;
+        board = board_sim_open(boardPort, NULL, 0, regs, 1, err, sizeof err);
+        if (!board) fprintf(stderr, "warning: the board commands are not answered: %s\n", err);
     }
     if (!quiet)
         printf("Sending to %s:%d (speed %g, %d PRIs read ahead)\n", host, port, speed, rd.count);

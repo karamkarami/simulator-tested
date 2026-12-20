@@ -40,6 +40,7 @@ int  mat_write_close(MatWriter *w);
 typedef struct MatStruct MatStruct;
 MatStruct *mat_struct_new(void);
 void mat_struct_double(MatStruct *s, const char *field, const double *v, size_t rows, size_t cols);
+void mat_struct_int16(MatStruct *s, const char *field, const int16_t *v, size_t rows, size_t cols);
 void mat_struct_scalar(MatStruct *s, const char *field, double v);
 void mat_struct_single(MatStruct *s, const char *field, const float *re, const float *im, const size_t *dims, int nd);
 void mat_struct_char(MatStruct *s, const char *field, const char *text);

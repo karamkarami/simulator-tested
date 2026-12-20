@@ -18,7 +18,7 @@ function ok = test_slc(quick)
 %      step (0.02 rad) as MATLAB; radar_live_sim (fidelity 'full' and 'fast', over UDP into the
 %      C receiver, which logs the DDC output): the same power (1 dB) and phase step
 %   4) the C receiver (when built) on the DDC files of run_radar_sim with the jammer: its logged
-%      DBF and SLC outputs equal those of MATLAB (DBF 1e-5, SLC 1e-3 relative) for QRD-SMI,
+%      DBF, pulse compression and SLC outputs equal those of MATLAB for QRD-SMI,
 %      QRD-RLS and NLMS, DBF of the elements 1 ... 44, SLC with 45 ... 48; its PPI modes: the
 %      profile of the SLC output exists only with the SLC
 %   5) DBF of the elements [3 10 17 40] and SLC with [1 48] in run_radar_sim (the selection by
@@ -27,7 +27,7 @@ function ok = test_slc(quick)
 %   7) configuration variants with the SLC and a jammer: radar modes 0, 1 (LFM), 2 (long range),
 %      4 MHz DDC, short or long pulse off, sub-pulses on 165 / 175 MHz with a 2 MHz jammer, staggered
 %      and scan-to-scan PRF, a training interval in range with QRD-RLS, two jammers with 3
-%      auxiliary elements and NLMS, VBDR (main CH1, SLC with CH2 ... CH4): setup, the export of
+%      auxiliary elements and NLMS, RDDC (main CH1, SLC with CH2 ... CH4): setup, the export of
 %      MATLAB equal to radar_export_config, a few PRIs of run_radar_sim
 %   6) (not quick) a weak target behind the elevation sidelobe of a jammer, with the hills of the
 %      terrain in the beam: detected without the jammer, missed with it (or 8 dB weaker); with the
@@ -71,6 +71,10 @@ for m = 0:2
     inc = mean(abs(y(:)).^2) / mean(abs(main(:)).^2);
     ok = check(10*log10(inc) < 0.5, sprintf('%s without jammer: %.2f dB more noise', upper(names{m+1}), 10*log10(inc))) && ok;
 end
+s2 = slc_settings(2);  s2.nlmsEps = 0;
+emptyAux = zeros(nA, n);
+y = sidelobe_canceller([], main, emptyAux, main(:, trainIdx), emptyAux(:, trainIdx), s2);
+ok = check(isequal(y, main), 'silent auxiliary cells with nlmsEps = 0 leave the main profile unchanged') && ok;
 aux = vA * jam + noise(nA, n);  main = gB * jam + noise(nB, n);
 s0 = slc_settings(0);  s1 = slc_settings(1);  s1.rlsLambda = 1;  s1.rlsDelta_dB = s0.smiLoading_dB;
 [y0, a] = sidelobe_canceller([], main, aux, main(:, trainIdx), aux(:, trainIdx), s0);
@@ -183,17 +187,30 @@ else
     fprintf('  radar_generate_ddc not built (%s): C generator checks skipped\n', gen);
 end
 
-%% 4) C receiver against MATLAB: DBF and SLC outputs
+%% 4) C receiver against MATLAB: DBF, pulse compression and SLC outputs
 recv = fullfile(build, ['radar_receiver' exeSfx]);
 send = fullfile(build, ['radar_stream_send' exeSfx]);
 c = radar_config();
 c.display.enable = false;  c.console.enable = false;  c.io.saveRaw = false;
 c.io.saveDdc = true;  c.io.outFolder = out;  c.io.ddcFolder = fullfile(out, 'ddc_pulses');
+c.io.saveMf = true;  c.io.mfFolder = fullfile(out, 'mf_pulses');
 c.sim.sectors_deg = [59.85 60.15];  c.targets = c.targets(1);
 c.rx.nChannelsUsedDbf = 1:44;  c.rx.nChannelsUsedSlc = 45:48;  c.slc.enable = true;  c.jammer.enable = true;
 if exist(c.io.ddcFolder, 'dir'), rmdir(c.io.ddcFolder, 's'); end
 run_radar_sim(c);
 f = dir(fullfile(c.io.ddcFolder, 'ddc_*.mat'));
+% The MATLAB MF recording must be the compressed beam before cancellation,
+% even in a run with both the jammer and SLC enabled.
+sysM = setup_radar(c);
+d = load(fullfile(c.io.ddcFolder, f(1).name));
+M = load(fullfile(c.io.mfFolder, sprintf('mf_%07d.mat', d.hdr.pulseNumber)));
+bb = complex(single(d.I(:, sysM.chDbf)), single(d.Q(:, sysM.chDbf)));
+for p = {'short', 'long'}
+    wv = sysM.wave.(p{1});
+    rp = matched_filter(digital_beamforming(ddc_segment(bb, wv), sysM.dbf.W), wv);
+    ok = check(norm(double(M.(p{1})(:)) - double(rp(:))) < 1e-5*norm(double(rp(:))), ...
+               [p{1} ' MF recording precedes SLC']) && ok;
+end
 if exist(recv, 'file') && exist(send, 'file')
     for m = 0:2
         cm = c;  cm.slc.algorithm = names{m+1};
@@ -203,7 +220,7 @@ if exist(recv, 'file') && exist(send, 'file')
         logDir = fullfile(out, 'logs');  logName = names{m+1};
         if exist(fullfile(logDir, logName), 'dir'), rmdir(fullfile(logDir, logName), 's'); end
         port = 50381 + m;
-        system(sprintf(['("%s" --config "%s" --port %d --log-dir "%s" --log-name %s --log-blocks dbf,slc --threads 2 ' ...
+        system(sprintf(['("%s" --config "%s" --port %d --log-dir "%s" --log-name %s --log-blocks dbf,mf,slc --threads 2 ' ...
                         '--idle-timeout 3 --quiet > "%s" 2>&1) &'], recv, cfgFile, port, logDir, logName, ...
                        fullfile(out, 'receiver.log')));
         pause(2);
@@ -212,30 +229,34 @@ if exist(recv, 'file') && exist(send, 'file')
         while toc(t0) < 30 && numel(dir(fullfile(logDir, logName, 'slc', 'slc_*.mat'))) < numel(f), pause(1); end
         pause(5);                                               % (the receiver stops after 3 s without data)
         st = struct('short', [], 'long', []);
-        errD = 0;  errS = 0;  nCmp = 0;
+        errD = 0;  errM = 0;  errS = 0;  nCmp = 0;
         for k = 1:numel(f)
             d = load(fullfile(c.io.ddcFolder, f(k).name));
             lf = fullfile(logDir, logName, 'slc', sprintf('slc_%07d.mat', d.hdr.pulseNumber));
+            mf = fullfile(logDir, logName, 'mf', sprintf('mf_%07d.mat', d.hdr.pulseNumber));
             df = fullfile(logDir, logName, 'dbf', sprintf('dbf_%07d.mat', d.hdr.pulseNumber));
             bb = complex(single(d.I(:, sysM.chDbf)), single(d.Q(:, sysM.chDbf)));
             bbAux = complex(single(d.I(:, sysM.slc.ch)), single(d.Q(:, sysM.slc.ch)));
             for p = {'short', 'long'}
                 wv = sysM.wave.(p{1});
                 bm = digital_beamforming(ddc_segment(bb, wv), sysM.dbf.W);
-                mainTrain = digital_beamforming(bb(wv.slcTrainIdx, :), sysM.dbf.W);
-                [y, st.(p{1})] = sidelobe_canceller(st.(p{1}), bm, ddc_segment(bbAux, wv).', mainTrain, ...
-                                                    bbAux(wv.slcTrainIdx, :).', sysM.slc);
-                if exist(lf, 'file') && exist(df, 'file')
-                    L = load(lf);  D = load(df);
+                rp = matched_filter(bm, wv);
+                aux = matched_filter(ddc_segment(bbAux, wv).', wv);
+                tr = wv.slcTrainIdx;
+                [y, st.(p{1})] = sidelobe_canceller(st.(p{1}), rp, aux, rp(:, tr), aux(:, tr), sysM.slc);
+                if exist(lf, 'file') && exist(mf, 'file') && exist(df, 'file')
+                    L = load(lf);  M = load(mf);  D = load(df);
                     errD = max(errD, norm(double(D.(p{1})(:)) - double(bm(:))) / norm(double(bm(:))));
+                    errM = max(errM, norm(double(M.(p{1})(:)) - double(rp(:))) / norm(double(rp(:))));
                     errS = max(errS, norm(double(L.(p{1})(:)) - double(y(:))) / norm(double(y(:))));
-                    nCmp = nCmp + 1;
+                    axisName = [p{1} 'Range_m'];
+                    if isequal(L.(axisName), M.(axisName), wv.range_m), nCmp = nCmp + 1; end
                 end
             end
         end
-        ok = check(nCmp == 2*numel(f) && errD < 1e-5 && errS < 1e-3, ...
-                   sprintf('C receiver = MATLAB, %s: %d of %d sub-pulse outputs, DBF %.1e, SLC %.1e relative', ...
-                           upper(names{m+1}), nCmp, 2*numel(f), errD, errS)) && ok;
+        ok = check(nCmp > 0 && nCmp == 2*numel(f) && errD < 1e-5 && errM < 1e-5 && errS < 1e-3, ...
+                   sprintf('C receiver = MATLAB, %s: %d of %d sub-pulse outputs, DBF %.1e, MF %.1e, SLC %.1e relative', ...
+                           upper(names{m+1}), nCmp, 2*numel(f), errD, errM, errS)) && ok;
     end
 else
     fprintf('  radar_receiver / radar_stream_send not built: C receiver comparison skipped\n');
@@ -246,8 +267,26 @@ c5 = radar_config();
 c5.rx.nChannelsUsedDbf = [3 10 17 40];  c5.rx.nChannelsUsedSlc = [1 48];  c5.slc.enable = true;
 s5 = setup_radar(c5);
 modes = ppi_display_modes(s5);
-ok = check(isequal(s5.chDbf, [3 10 17 40]) && isequal(s5.slc.ch, [1 48]) && any(strcmp(modes, 'slc')) && ...
-           any(strcmp(modes, 'dbf')), 'DBF [3 10 17 40], SLC [1 48]: the display modes have DBF and SLC out') && ok;
+ok = check(isequal(s5.chDbf, [3 10 17 40]) && isequal(s5.slc.ch, [1 48]) && ...
+           isequal(modes(end-2:end), {'dbf', 'mf', 'slc'}), 'display modes follow DBF, pulse compression, SLC') && ok;
+V = ppi_video_init(s5, c5.rx.maxRange_m);
+x = {1:s5.wave.short.nRange, 1:s5.wave.long.nRange};
+ok = check(isequal(ppi_profile_row(V, 'mf', x), ppi_profile_row(V, 'slc', x)), ...
+           'SLC and pulse compression profiles have the same range axis') && ok;
+for p = {'short', 'long'}
+    wv = s5.wave.(p{1});
+    ok = check(isequal(wv.slcTrainIdx, max(1, wv.nRange-c5.slc.trainCells+1):wv.nRange), ...
+               [p{1} ' SLC trains on the last valid compressed range cells']) && ok;
+end
+bad = c5;
+bad.slc.trainRange_m.short = s5.wave.short.range_m(end) + [100 200];
+rejected = false;
+try
+    setup_radar(bad);
+catch err
+    rejected = ~isempty(strfind(err.message, 'trainRange_m.short'));
+end
+ok = check(rejected, 'reject a training interval beyond the last short-pulse compressed cell') && ok;
 c5.rx.nChannelsUsedDbf = 5;  c5.rx.nChannelsUsedSlc = [6 7];
 s5 = setup_radar(c5);
 modes = ppi_display_modes(s5);
@@ -263,19 +302,20 @@ c5.sim.sectors_deg = [59.9 60.1];  c5.targets = c5.targets(1);
 c5.rx.nChannelsUsedDbf = 5;  c5.rx.nChannelsUsedSlc = [6 7];  c5.slc.enable = true;  c5.jammer.enable = true;
 try
     r5 = run_radar_sim(c5);
-    ok = check(r5.nProcessed > 0, sprintf('run_radar_sim with one main element and an SLC: %d PRIs', r5.nProcessed)) && ok;
+    ok = check(r5.nProcessed > 0 && r5.timing_us(2) > 0 && r5.timing_us(11) > 0, ...
+               sprintf('run_radar_sim with one main element and an SLC: %d PRIs', r5.nProcessed)) && ok;
 catch err
     ok = check(false, ['run_radar_sim with one main element and an SLC: ' err.message]) && ok;
 end
 
 %% 7) configuration variants with the SLC and the jammer: radar modes 0 / 1 / 2, 4 MHz DDC, one
-% sub-pulse, other carriers, staggered and scan-to-scan PRF, a training interval in range, VBDR:
+% sub-pulse, other carriers, staggered and scan-to-scan PRF, a training interval in range, RDDC:
 % setup, the same export in MATLAB and C, a few PRIs of run_radar_sim (the jammer cancelled)
 exe = fullfile(build, ['radar_export_config' exeSfx]);
 variants = {'mode 0 (phase codes)', {}
             'mode 1 (LFM)', {'modes.active', 1}
             'mode 2 (long range, set receive windows)', {'modes.active', 2}
-            '4 MHz DDC', {'ddc.outputRate_Hz', 4e6}
+            '4 MHz DDC', {'ddc.outputRate_Hz', 4e6; 'rx.manualDdc', false}
             'short pulse off', {'wave.short.enable', false}
             'long pulse off', {'wave.long.enable', false}
             'short 165 MHz, long 175 MHz, jammer 175 MHz 2 MHz wide', {'wave.short.fc_Hz', 165e6; 'wave.long.fc_Hz', 175e6; ...
@@ -286,8 +326,8 @@ variants = {'mode 0 (phase codes)', {}
             'two jammers, 3 auxiliary elements, NLMS', {'rx.nChannelsUsedSlc', [46 47 48]; 'rx.nChannelsUsedDbf', 1:45; ...
                 'jammer.erp_W', [2 1]; 'jammer.az_deg', [60 61]; 'jammer.el_deg', [2 -5]; 'jammer.range_m', [50e3 30e3]; ...
                 'jammer.bandwidth_Hz', [10e6 10e6]; 'slc.algorithm', 'nlms'}
-            'VBDR: main CH1, SLC with CH2 ... CH4 (J1 ... J3)', {'udp.format', 'vbdr'; 'rx.nChannelsUsedDbf', 1; ...
-                                                                'rx.nChannelsUsedSlc', [2 3 4]}};
+            'RDDC: main CH1, SLC with CH2 ... CH4', {'udp.format', 'rddc'; 'rx.nChannelsUsedDbf', 1; ...
+                                                    'rx.nChannelsUsedSlc', [2 3 4]}};
 for k = 1:size(variants, 1)
     c = radar_config();
     c.display.enable = false;  c.console.enable = false;  c.io.saveRaw = false;  c.clutter.enable = false;
