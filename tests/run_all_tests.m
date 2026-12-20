@@ -15,7 +15,9 @@
 %   graphics toolkit: the interactive PPI test is skipped, the other tests
 %   run without the PPI).
 
-addpath(fileparts(mfilename('fullpath')));
+testDir = fileparts(mfilename('fullpath'));
+root = fileparts(testDir);
+addpath(root, fullfile(root, 'src'), testDir);
 tests = cell(0, 2);                                  % {name, test function} in the order they run
 
 for mode = {'fixed', 'staggered'}
@@ -110,10 +112,14 @@ end
 % A test that stops with an error counts as failed; the others still run.
 passed = false(1, size(tests, 1));
 for i = 1:size(tests, 1)
+    fprintf('\n[%d/%d] %s\n', i, size(tests, 1), tests{i, 1});
     try
         passed(i) = tests{i, 2}();
     catch err
         fprintf('%s: ERROR %s\n', tests{i, 1}, err.message);
+        for frame = 1:numel(err.stack)
+            fprintf('  %s:%d\n', err.stack(frame).file, err.stack(frame).line);
+        end
     end
 end
 

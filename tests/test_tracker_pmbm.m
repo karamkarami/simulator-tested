@@ -340,7 +340,7 @@ if nargin > 4 && minSpeed
     cfg.track.minSpeed_mps = 5;
 end
 persistent cache
-key = sprintf('%d_%s', dim, prf);
+key = sprintf('d%d_%s', dim, prf);                  % MATLAB struct fields start with a letter
 if isempty(cache), cache = struct(); end
 if isfield(cache, key)                               % the radar setup is the same; only the tracker differs
     sys = cache.(key);
