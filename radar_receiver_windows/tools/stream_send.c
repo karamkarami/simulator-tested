@@ -68,6 +68,7 @@ typedef int sock_t;
 #include "ddc_files.h"
 #include "mfile.h"
 
+#include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -270,7 +271,18 @@ static int next_recorded(Source *s, Pri *p, char *err, size_t errLen)
                 memcpy(s->pending, d, len);
                 s->pendingLen = len;
                 s->havePending = 1;
-                p->pri_s = s->vbdr ? previous_prt(s, d) : header_time(d) - p->time_s;
+                if (s->vbdr) {
+                    p->pri_s = previous_prt(s, d);
+                } else {
+                    /* RDDC has timestamps, not a PRI field. A sector gap
+                     * spans several pulses, so use their mean interval for
+                     * --no-gaps and --spread. Unsigned subtraction handles
+                     * counter wrap. Keep the timestamps for normal replay. */
+                    const uint32_t step = pulse_of(s, d) - p->pulse;
+                    const double dt = header_time(d) - p->time_s;
+                    p->pri_s = step > 0 && step < 0x80000000u && dt > 0 && isfinite(dt)
+                             ? dt / step : s->lastPri;
+                }
                 return 1;
             }
         }
@@ -352,7 +364,7 @@ static int source_next(Source *s, Pri *p, char *err, size_t errLen)
         if (r == 1) break;
         if (++s->loop >= s->loops) return 0;
         /* next loop: start again, continue the pulse numbers and the time */
-        s->pulseOffset = s->vbdr ? s->lastPulse + 1 - s->firstPulse : s->lastPulse;
+        s->pulseOffset = s->lastPulse + 1 - s->firstPulse;
         s->timeShift = s->lastTime + s->lastPri - s->t0;
         if (s->folder) {
             s->next = 0;

@@ -1044,7 +1044,7 @@ radar_stream_send stream.rec --port 50001 --loops 10
 | `--speed X` | 1 | replay speed (0 = as fast as possible) |
 | `--payload BYTES` | 1400 | DDC bytes per datagram (DDC files only; 1400 fits a 1500-byte MTU) |
 | `--spread F` | 0 | send the datagrams of a PRI evenly over the fraction F of the PRI instead of as one burst |
-| `--no-gaps` | | a skipped sector (gap in the pulse numbers) lasts one PRI instead of its real duration |
+| `--no-gaps` | | a skipped sector lasts one PRI. Recorded RDDC uses the mean PRI across the gap because its header stores pulse numbers and start times only. The original timestamps stay in the datagrams. |
 | `--catch-up` | | after a late PRI, send the next ones at once until the original schedule is reached (default: keep the PRI spacing, no burst) |
 | `--loops N` | 1 | send the data N times; pulse numbers and times continue |
 | `--queue N` | 256 | PRIs read ahead (filled before the first PRI is sent) |
