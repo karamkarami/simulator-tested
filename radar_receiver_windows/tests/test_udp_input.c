@@ -629,7 +629,7 @@ static uint16_t vbdr_sample(uint32_t frame, int sub, int i)
 
 static uint32_t vbdr_packet(uint8_t *d, uint32_t frame, int single, int sub, uint16_t az, uint16_t prev)
 {
-    const int n = sub ? (single ? 600 : 1200) : (single ? 2221 : 1939);
+    const int n = sub ? 15240 : (single ? 2240 : 1939);
     const int words = sub ? n : 2 * n;
     const uint16_t bytes = (uint16_t)(80 + 2 * words);
     memset(d, 0, 80);
@@ -651,7 +651,7 @@ static uint32_t vbdr_packet(uint8_t *d, uint32_t frame, int single, int sub, uin
 
 static void check_vbdr_samples(const PriData *d, uint32_t frame, int single)
 {
-    const int iq = single ? 2221 : 1939, spectrum = single ? 600 : 1200;
+    const int iq = single ? 2240 : 1939, spectrum = 15240;
     CHECK(d->nCh == 1 && d->format == UDP_FORMAT_VBDR && d->pulseNumber == frame);
     CHECK(d->nSamples == iq && d->nSpectrum == spectrum && d->iq && d->spectrum);
     CHECK(d->prfNumber == 123 && d->codeIndex == 3 && d->rfIndex == 50);
@@ -672,24 +672,29 @@ static void test_vbdr_network(int port)
     if (!in) return;
     udp_input_set_format(in, UDP_FORMAT_VBDR);
     CHECK(sender_open(&tx, port));
-    uint8_t d[9000];
+    uint8_t d[80 + 2 * 15240];
     PriData pri = {0};
     VbdrTiming vt = {0};
     RadarConfig cfg = {0};
-    cfg.meanPri_s = 1185e-6;
+    /* Alternate mode every frame. Each header reports the previous mode's PRI. */
+    const uint16_t prev_us[] = {0, 1185, 1285, 1185};
+    double elapsed = 0;
     for (int k = 0; k < 4; k++) {
         const uint32_t frame = UINT32_MAX - 1 + (uint32_t)k;
         const int single = k % 2;
+        cfg.meanPri_s = single ? 1285e-6 : 1185e-6;
         for (int j = 0; j < 2; j++) {
-            const int sub = j ^ single;
-            const uint32_t len = vbdr_packet(d, frame, single, sub, 0, k ? 1185 : 0);
-            CHECK(len == (sub ? (single ? 1280u : 2480u) : (single ? 8964u : 7836u)));
+            const int sub = j ^ (k / 2);    /* IQ first in both modes, then IF first in both */
+            const uint32_t len = vbdr_packet(d, frame, single, sub, 0, prev_us[k]);
+            CHECK(len == (sub ? 30560u : (single ? 9040u : 7836u)));
             send_bytes(&tx, d, len);
         }
         CHECK(udp_input_next(in, &pri, 1000) == 1);
         check_vbdr_samples(&pri, frame, single);
         vbdr_complete_pri(&vt, &cfg, &pri);
-        CHECK(fabs(pri.time_s - k * cfg.meanPri_s) < 1e-12 && vt.missing == 0);
+        CHECK(fabs(pri.time_s - elapsed) < 1e-12 && vt.missing == 0);
+        CHECK(fabs(pri.curPrt_s - cfg.meanPri_s) < 1e-12);
+        elapsed += cfg.meanPri_s;
     }
     UdpStats st;
     udp_input_stats(in, &st);
@@ -702,7 +707,7 @@ static void test_vbdr_network(int port)
 
 static void test_vbdr(void)
 {
-    uint8_t d[9000];
+    uint8_t d[80 + 2 * 15240];
     FILE *f = fopen(VBDR_FILE, "wb");
     CHECK(f != NULL);
     if (!f) return;
@@ -718,8 +723,12 @@ static void test_vbdr(void)
     write_record(f, d, len);
     len = vbdr_packet(d, 12, 0, 0, 100, 1100);
     write_record(f, d, len);
-    len = vbdr_packet(d, 12, 1, 1, 100, 1100);     /* mismatched mode */
+    len = vbdr_packet(d, 12, 1, 0, 100, 1100);     /* conflicting mode for the same IQ packet */
     write_record(f, d, len);
+    len = vbdr_packet(d, 12, 0, 1, 100, 1100);     /* only the spectrum, missing the noise gate */
+    put16(d, 12, 12240);
+    put16(d, 14, 80 + 2 * 12240);
+    write_record(f, d, 80 + 2 * 12240);
     len = vbdr_packet(d, 12, 0, 1, 101, 1100);     /* conflicting system parameters */
     write_record(f, d, len);
     len = vbdr_packet(d, 12, 0, 1, 100, 1100);
@@ -766,7 +775,7 @@ static void test_vbdr(void)
     cfg.pulse[PULSE_LONG].fc_Hz = 200e6;
     cfg.codeIndex[PULSE_SHORT] = 4;
     CHECK(vbdr_matches_config(&cfg, &pri));
-    cfg.nDdc = 2221;
+    cfg.nDdc = 2240;
     CHECK(!vbdr_matches_config(&cfg, &pri));          /* old mode in the queue */
     cfg.nDdc = 1939;
     cfg.pulse[PULSE_LONG].fc_Hz = 178e6;
@@ -797,7 +806,7 @@ static void test_vbdr(void)
     CHECK(udp_input_next(in, &pri, 0) == -1);
     UdpStats st;
     udp_input_stats(in, &st);
-    check_stats(&st, 23, 13, 3, 2);
+    check_stats(&st, 24, 14, 3, 2);
     udp_input_close(in);
     pri_data_free(&pri);
     remove(VBDR_FILE);

@@ -1,7 +1,8 @@
 function packets = udp_make_vbdr(hdr, I, Q, vbdr)
 %UDP_MAKE_VBDR  One TVR frame, two little-endian UDP datagrams.
 %   The first carries interleaved I/Q of element 1. The second carries
-%   hdr.spectrum, the signed real IF samples (zero for IQ-only recordings).
+%   hdr.spectrum, the signed real IF samples from the spectrum gate followed
+%   by the noise gate (zero for IQ-only recordings).
 %   Each has 8 uint16 metadata words, 32 system words, then int16 samples.
 v = udp_vbdr_layout(vbdr.mode);
 if ~isnumeric(I) || ~isnumeric(Q) || ~ismatrix(I) || ~isreal(I) || ~isreal(Q) || ...

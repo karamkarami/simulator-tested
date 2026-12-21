@@ -224,7 +224,8 @@ int ddc_load(const char *path, DdcPri *p, char *err, size_t errLen)
     p->rfIndex = 0;
     p->nSpectrum = 0;
     p->prfNumber = (uint16_t)p->pulseNumber;
-    if (vbdr_spectrum_count(p->nSamples)) {
+    const int nIF = vbdr_spectrum_count(p->nSamples);
+    if (nIF) {
         const MatVar *fc = mat_field(hdr, "longFc_Hz");
         if (!fc) fc = mat_field(hdr, "fc_Hz");
         p->codeIndex = tvr_word(mat_field(hdr, "codeIndex"), 0, 0);
@@ -234,7 +235,7 @@ int ddc_load(const char *path, DdcPri *p, char *err, size_t errLen)
         const MatVar *spec = mat_field(hdr, "spectrum");
         if (spec && spec->numel) {
             if (!spec->re || spec->im || (spec->rows != 1 && spec->cols != 1) ||
-                spec->numel != (size_t)vbdr_spectrum_count(p->nSamples))
+                spec->numel != (size_t)nIF)
                 p->nSpectrum = -1;                    /* reject only for TVR playback */
             else {
                 p->nSpectrum = (int)spec->numel;

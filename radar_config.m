@@ -156,8 +156,9 @@ cfg.adc.overloadWarn     = 0.01;   % warn when more than this fraction of the re
 % of them (cfg.modes.active), at most 8 modes 0 ... 7. A mode with one sub-pulse per PRI (only
 % the short or only the long pulse) switches the other one off in its file
 % (cfg.wave.<pulse>.enable = false).
+% Modes 0 and 1 set cfg.proc.cpiMode = 'manual' and cfg.proc.cpiLength = 128 in their mode files.
 %   mode 0 'medium_mode'      TVR dual P4 codes, 13 and 58 us, PRI 1185 us
-%   mode 1 'lfm_mode'         TVR single LFM pulse, 71 us, PRI 1185 us
+%   mode 1 'lfm_mode'         TVR single LFM pulse, 77 us, PRI 1285 us
 %   mode 2 'long_range_mode'  example of set transmit times and receive windows: short pulse at
 %                             11 us (received 40 ... 248 us), long pulse of 125 us at 321 us
 %                             (received 533 ... 1780 us, to 200 km), LFM, PRI 1.8 ms

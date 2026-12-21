@@ -145,6 +145,7 @@ typedef struct {
     uint32_t      *len;         /* length of every datagram                     */
     int            lenCap, nPkt;
     uint32_t       pulse;
+    int            nIQ;         /* TVR IQ sample count, 0 for an IF-only frame */
     int            prtIndex;    /* PRT register when available in a DDC file   */
     double         time_s, pri_s;
 } Pri;
@@ -186,7 +187,7 @@ typedef struct {
     double    timeShift, t0, lastTime, lastPri;
     int       haveT0;
     /* recorded VBDR stream: the PRI times from the PRTs */
-    int       vbdrHave;
+    int       vbdrHave, lastIQ;
     double    vbdrTime;
 } Source;
 
@@ -253,6 +254,7 @@ static int next_recorded(Source *s, Pri *p, char *err, size_t errLen)
     size_t used = 0;
     int have = 0;
     p->nPkt = 0;
+    p->nIQ = 0;
     for (;;) {
         unsigned char *d;
         uint32_t len;
@@ -302,6 +304,7 @@ static int next_recorded(Source *s, Pri *p, char *err, size_t errLen)
                 p->time_s = header_time(d);
             }
         }
+        if (s->vbdr && vbdr_get16(d + 10) == 0) p->nIQ = vbdr_get16(d + 12);
         p->len[p->nPkt++] = len;
         used += len;
     }
@@ -313,7 +316,12 @@ static int next_recorded(Source *s, Pri *p, char *err, size_t errLen)
         return 0;
     }
     if (!have) p->time_s = s->lastTime;               /* only foreign datagrams */
-    p->pri_s = s->vbdr ? previous_prt(s, p->data) : s->lastPri;    /* no following header */
+    p->pri_s = s->vbdr ? previous_prt(s, p->data) : s->lastPri;
+    /* At EOF there is no following header. Right after a mode change the
+     * previous PRT belongs to the old mode. Use the new mode's nominal
+     * interval for the loop boundary, also when a lone frame has zero PRT. */
+    if (s->vbdr && p->nIQ && (s->lastIQ ? p->nIQ != s->lastIQ : !vbdr_get16(p->data + 24)))
+        p->pri_s = p->nIQ == VBDR_SINGLE_IQ ? 1285e-6 : 1185e-6;
     return 1;
 oom:
     snprintf(err, errLen, "out of memory");
@@ -329,7 +337,7 @@ static int next_file(Source *s, Pri *p, char *err, size_t errLen)
     const int n = s->vbdr ? ddc_vbdr_count(s->ddc.nSamples, &bytes)
                           : ddc_datagram_count(&s->ddc, s->payload, &bytes);
     if (s->vbdr && !vbdr_ddc_ok(s->ddc.nSamples, s->ddc.ddcFs_Hz, s->ddc.ddcT0_s)) {
-        snprintf(err, errLen, "%s: TVR needs %d or %d baseband samples at 2 MHz starting at -62.75 or -42.75 us",
+        snprintf(err, errLen, "%s: TVR needs %d samples at -62.75 us or %d at -42.75 us (2 MHz)",
                  s->files[s->next - 1], VBDR_DUAL_IQ, VBDR_SINGLE_IQ);
         return -1;
     }
@@ -348,6 +356,7 @@ static int next_file(Source *s, Pri *p, char *err, size_t errLen)
         snprintf(err, errLen, "%s: invalid TVR channel data, spectrum length or system parameter", s->files[s->next - 1]);
         return -1;
     }
+    p->nIQ = s->ddc.nSamples;
     p->pulse = s->ddc.pulseNumber;
     p->prtIndex = s->ddc.prtIndex;
     p->time_s = s->ddc.time_s;
@@ -358,11 +367,13 @@ static int next_file(Source *s, Pri *p, char *err, size_t errLen)
 /* Next PRI of the source (all loops). Returns 1, 0 at the end or -1 on an error. */
 static int source_next(Source *s, Pri *p, char *err, size_t errLen)
 {
+    int firstOfLoop = 0;
     for (;;) {
         const int r = s->folder ? next_file(s, p, err, errLen) : next_recorded(s, p, err, errLen);
         if (r < 0) return -1;
         if (r == 1) break;
         if (++s->loop >= s->loops) return 0;
+        firstOfLoop = 1;
         /* next loop: start again, continue the pulse numbers and the time */
         s->pulseOffset = s->lastPulse + 1 - s->firstPulse;
         s->timeShift = s->lastTime + s->lastPri - s->t0;
@@ -372,6 +383,7 @@ static int source_next(Source *s, Pri *p, char *err, size_t errLen)
             rewind(s->f);
             s->havePending = 0;
             s->vbdrHave = 0;
+            s->lastIQ = 0;
         }
     }
     if (!s->haveT0) {
@@ -388,6 +400,9 @@ static int source_next(Source *s, Pri *p, char *err, size_t errLen)
             if (s->vbdr) {                             /* both TVR datagrams carry the frame and PRF numbers */
                 vbdr_put32(d, get_u32(d) + s->pulseOffset);
                 vbdr_put16(d + 16, (uint16_t)(vbdr_get16(d + 16) + s->pulseOffset));
+                /* Both packets of the first frame follow the preceding loop's final PRI. */
+                if (firstOfLoop && s->lastPri > 0 && s->lastPri * 1e6 < 65535.5)
+                    vbdr_put16(d + 24, (uint16_t)lround(s->lastPri * 1e6));
                 continue;
             }
             if (!is_rddc(d, p->len[i])) continue;
@@ -396,6 +411,7 @@ static int source_next(Source *s, Pri *p, char *err, size_t errLen)
             memcpy(d + 32, &t, 8);
         }
     }
+    if (p->nIQ) s->lastIQ = p->nIQ;
     s->lastPulse = p->pulse;
     s->lastTime = p->time_s;
     if (p->pri_s > 0) s->lastPri = p->pri_s;
@@ -612,15 +628,16 @@ int main(int argc, char **argv)
         return 1;
     }
     if (vbdr && !noBoard && rd.count) {
-        /* Start the register image from the first datagram even when the
-         * recording begins with the real IF channel. */
-        const unsigned char *d = rd.slots[0].data;
-        const int n = vbdr_get16(d + 12);
+        /* IF lengths are identical. The first PRI with IQ identifies the mode. */
+        const Pri *initial = &rd.slots[0];
+        for (int i = 0; i < rd.count; ++i) {
+            if (rd.slots[i].nIQ) { initial = &rd.slots[i]; break; }
+        }
         uint8_t regs[256] = { 0 };
-        regs[0] = (uint8_t)(n == VBDR_SINGLE_IQ || n == VBDR_SINGLE_IF);
-        regs[1] = (uint8_t)vbdr_get16(d + 32);
-        regs[2] = (uint8_t)vbdr_get16(d + 34);
-        regs[5] = (uint8_t)rd.slots[0].prtIndex;
+        regs[0] = (uint8_t)(initial->nIQ == VBDR_SINGLE_IQ);
+        regs[1] = (uint8_t)vbdr_get16(initial->data + 32);
+        regs[2] = (uint8_t)vbdr_get16(initial->data + 34);
+        regs[5] = (uint8_t)initial->prtIndex;
         regs[0x28] = 1;
         board = board_sim_open(boardPort, NULL, 0, regs, 1, err, sizeof err);
         if (!board) fprintf(stderr, "warning: the board commands are not answered: %s\n", err);

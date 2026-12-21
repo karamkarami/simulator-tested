@@ -512,6 +512,10 @@ int main(int argc, char **argv)
     CHECK(st.level == 0 && board_sim_register(g_sim, 0x01) == 3);
     CHECK(board_control_take_config(bc, &next, &mode, NULL) && next.udpFormat == UDP_FORMAT_VBDR &&
           next.codeIndex[0] == 4 && next.codeIndex[1] == 4 && next.nDdc == 1939);
+    CHECK(next.cpiLength == 128 && fabs(next.meanPri_s - 1185e-6) < 1e-12);
+    CHECK(next.pulse[PULSE_SHORT].nPulse == 26 && next.pulse[PULSE_LONG].nPulse == 116);
+    CHECK(next.pulse[PULSE_SHORT].rxFirst == 162 && next.pulse[PULSE_SHORT].rxCount == 116);
+    CHECK(next.pulse[PULSE_LONG].rxFirst == 612 && next.pulse[PULSE_LONG].rxCount == 1324);
     radar_config_free(&next);
     board_control_request(bc, BOARD_REQ_SET, BOARD_RF, 178, NULL);
     wait_idle(bc, &st);
@@ -524,7 +528,12 @@ int main(int argc, char **argv)
     wait_idle(bc, &st);
     CHECK(st.mode == 1 && g_commands == 8 && g_writes[0] && g_writes[1] && g_writes[2] && g_writes[5]);
     CHECK(board_sim_register(g_sim, 0x01) == 0 && board_sim_register(g_sim, 0x02) == 20);
-    CHECK(board_control_take_config(bc, &next, &mode, NULL) && mode == 1 && next.nDdc == 2221 && !next.pulse[0].enable);
+    CHECK(board_control_take_config(bc, &next, &mode, NULL) && mode == 1 && next.nDdc == 2240 && !next.pulse[0].enable);
+    CHECK(next.cpiLength == 128 && fabs(next.meanPri_s - 1285e-6) < 1e-12);
+    CHECK(next.pulse[PULSE_LONG].nPulse == 154);
+    /* All 1990 samples of [82, 1077) us and all complete 77 us echoes. */
+    CHECK(next.pulse[PULSE_LONG].rxFirst == 250 && next.pulse[PULSE_LONG].rxCount == 1990);
+    CHECK(next.pulse[PULSE_LONG].nRange == 1837);
     radar_config_free(&next);
     board_control_request(bc, BOARD_REQ_SET, BOARD_RF, 200, NULL);
     wait_idle(bc, &st);

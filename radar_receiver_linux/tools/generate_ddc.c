@@ -935,8 +935,10 @@ static void setup(Radar *s, int vbdr)
         const double recEnd = (double)(s->m0 + s->nAdc) / s->fs;
         if (recEnd > minPri + 1e-12)
             fail("The manual DDC record (cfg.rx.nDdc, cfg.rx.ddcT0_s) ends after the shortest PRI (%.1f us).", minPri * 1e6);
+        /* Include the last DDC half-cell and allow for rounding to the ADC grid. */
+        const double ddcEnd = s->m0 / s->fs + halfSpan + (nSet - 0.5) / s->fsOut;
         for (int i = 0; i < 2; i++)
-            if (s->w[i].enable && s->w[i].rx1Set && s->w[i].rx1 > recEnd - halfSpan + 1e-12 &&
+            if (s->w[i].enable && s->w[i].rx1Set && s->w[i].rx1 > ddcEnd + 0.5 / s->fs + 1e-12 &&
                 !num_or("rx.clipToRecord", 0))
                 fail("cfg.wave.%s.rxEnd_s is after the last DDC sample of the manual record "
                      "(cfg.rx.nDdc, cfg.rx.ddcT0_s).", names[i]);
@@ -1000,10 +1002,11 @@ static void setup(Radar *s, int vbdr)
             fail("TVR VBDR does not carry SLC elements.");
         if (!vbdr_ddc_ok(s->nDdc, s->fsOut, s->ddcT0) || s->fs != 120e6 ||
             mode != (s->nDdc == VBDR_SINGLE_IQ) || !wl->enable || ws->enable != (mode == 0))
-            fail("TVR VBDR requires mode 0 (1939 I/Q) or mode 1 (2221 I/Q), 120 MHz ADC and 2 MHz DDC.");
+            fail("TVR VBDR requires mode 0 (%d I/Q) or mode 1 (%d I/Q), 120 MHz ADC and 2 MHz DDC.",
+                 VBDR_DUAL_IQ, VBDR_SINGLE_IQ);
         if ((ws->enable && fabs(ws->tTx) > 1e-12) || fabs(wl->tTx - (ws->enable ? 180e-6 : 0)) > 1e-12)
             fail("TVR VBDR transmission times must match the zero-delay indices.");
-        if (minPri < (ws->enable ? 1075e-6 : 1175e-6) - 1e-12)
+        if (minPri < vbdr_noise_end_s(s->nDdc) - 1e-12)
             fail("TVR VBDR requires a PRI extending through the noise gate.");
         if (wl->fc < 150e6 || wl->fc > 200e6 || fmod(wl->fc, 1e6) != 0 || (ws->enable && ws->fc != wl->fc) ||
             wl->fc < num_or("fcMin_Hz", 150e6) || wl->fc > num_or("fcMax_Hz", 200e6))
@@ -1895,19 +1898,18 @@ static double simulate_pri(const Radar *s, const Clutter *C, const Target *tg, i
     return clipped;
 }
 
-/* The TVR spectrum gate is later than the DDC record. Sample its first
- * 10 / 5 us at 120 MHz (145 ... 205 MHz), without modifying the I/Q noise
- * sequence. Terrain clutter and STC belong to the processing windows. */
+/* Both IF gates use one ADC channel. The spectrometer sees late echoes
+ * and jammers at a fixed LO. The reference gate measures receiver noise. */
 static void simulate_spectrum(const Radar *s, const Target *tg, int nTg, const Pri *pr, uint64_t seed, int16_t *out)
 {
     Radar gate = *s;
-    gate.nAdc = s->nSpectrum;
+    gate.nAdc = VBDR_SPECTRUM_DURATION_US * 120;
     gate.nCh = 1;
-    gate.m0 = (s->nDdc == VBDR_DUAL_IQ ? 1000 : 1100) * 120;
+    gate.m0 = vbdr_spectrum_start_us(s->nDdc) * 120;
     gate.nRx = gate.stcOn = 0;
     gate.rxSample = NULL;
     gate.jamFft = s->spectrumFft;
-    double lo[VBDR_DUAL_IF], phases[2];
+    double lo[VBDR_IF], phases[2];
     gate.fLOs = lo;
     for (int k = 0; k < gate.nAdc; k++) lo[k] = 145e6;
     for (int i = 0; i < 2; i++) {
@@ -1915,12 +1917,17 @@ static void simulate_spectrum(const Radar *s, const Target *tg, int nTg, const P
         gate.w[i].fLO = 145e6;
         gate.w[i].fIF = gate.w[i].fc - gate.w[i].fLO;
     }
-    float x[VBDR_DUAL_IF];
+    float x[VBDR_IF];
     Work wk = { 0 };
     wk.x = x;
     wk.adc = out;
     wk.y1 = phases;
     simulate_adc(&gate, NULL, tg, nTg, pr, seed ^ UINT64_C(0x53504543), &wk);
+    wk.adc += gate.nAdc;
+    gate.m0 += gate.nAdc;
+    gate.nAdc = VBDR_NOISE_DURATION_US * 120;
+    gate.nJam = gate.addLeak = 0;
+    simulate_adc(&gate, NULL, NULL, 0, pr, seed ^ UINT64_C(0x4e4f4953), &wk);
 }
 
 #ifndef RADAR_LIVE_SIM
@@ -2134,7 +2141,7 @@ static int run(const Options *opt)
         for (int j = 0; j < nActive; j++) {
             const Pri *pr = &sched[active[j]];
             clip[j] = simulate_pri(&s, C, tg, nTg, pr, seed, &wk);
-            int16_t spectrum[VBDR_DUAL_IF];
+            int16_t spectrum[VBDR_IF];
             if (s.nSpectrum) simulate_spectrum(&s, tg, nTg, pr, seed, spectrum);
             if (saveRaw) write_file(rawDir, "pulse", compressed, &s, pr, "adcData", wk.adc, (size_t)s.nAdc,
                                     NULL, NULL, s.nSpectrum ? spectrum : NULL);

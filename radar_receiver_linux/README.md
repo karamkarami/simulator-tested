@@ -306,7 +306,8 @@ records behave as before):
   newest pulse unfiltered instead of the canceller / FIR output (the same
   CPI), and their own noise gain, so the noise floor stays flat.
 * **CPI length** `cfg.proc.cpiMode = 'auto' | 'manual'` (`cfg.proc.cpiLength`):
-  only the exported `cpiLength`, `nfft`, noise gains and looks change.
+  modes 0 and 1 default to 128 pulses in manual mode. For their fixed
+  PRFs this gives 126 valid MTI outputs and a 128-point Doppler FFT.
 * **TOMHT tracker** (`cfg.track.method = 'tomht'`; `trackMethod` 2, the
   IMM-UKF records `pmbm...` and `tomhtParams` = [pd maxHyp kBest
   log(hypPrune) nScan confirmScore deleteScore pDelete]): `tracker_tomht.c`,
@@ -458,10 +459,21 @@ Channel 1, subchannel 0 contains int16 IQ pairs for element 1. Subchannel
 1 contains real int16 IF samples for spectroscopy. Both packets must
 refer to the same frame and mode. The receiver discards frames that
 conflict with its record length, carrier or phase code before logging
-or processing them. Mode 0 has 1939 IQ pairs and 1200 IF
-samples. Mode 1 has 2221 IQ pairs and 600 IF samples. Both have a
-1185 us PRI. See [TVR timing](../README.md#pri-timeline-and-range-coverage)
-and the [wire format](../README.md#vbdr-stream) for details.
+or processing them. Mode 0 has 1939 IQ pairs per 1185 us PRI. Mode 1
+has 2240 IQ pairs per 1285 us PRI. The 77 us pulse in mode 1 has a full
+82–1077 us receive window in both RDDC and VBDR.
+
+Each IF packet contains 12240 spectrum samples followed by 3000 noise
+samples at 120 MHz. The 102 us spectrum gate starts at 1000 us in mode 0
+and 1128 us in mode 1. The 25 us noise reference follows immediately.
+The receiver identifies the mode from the IQ packet, in either arrival order.
+The 30560-byte IF datagram requires IP fragmentation at standard and
+9000-byte MTUs. Both ends must use the updated packet lengths.
+
+Export mode 1 with
+`cfg.udp.format='vbdr'` for a TVR receiver. See
+[TVR timing](../README.md#pri-timeline-and-range-coverage) and the
+[wire format](../README.md#vbdr-stream) for details.
 
 For a loopback test, export a compatible configuration. Run the sender
 in a separate terminal. Set the same mode on both sides.

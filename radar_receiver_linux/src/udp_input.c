@@ -213,8 +213,8 @@ static int parse_valid(const uint8_t *d, size_t len, PacketHeader *h)
     return (uint64_t)h->first * 4 + payload <= priBytes;
 }
 
-/* Normalize TVR metadata to the same assembly layout as RDDC. The sample
- * count identifies the mode even when the IF packet arrives before IQ. */
+/* Only the IQ packet identifies the mode. When IF arrives first,
+ * leave nSamples unset until the matching IQ packet arrives. */
 static int parse_vbdr(const uint8_t *d, size_t len, PacketHeader *h)
 {
     if (!vbdr_valid(d, len)) return 0;
@@ -223,9 +223,8 @@ static int parse_vbdr(const uint8_t *d, size_t len, PacketHeader *h)
     h->pktCount = 2;
     h->nCh = 1;
     const int n = vbdr_get16(d + 12);
-    h->nSamples = h->pktIdx == 0 ? n : (n == VBDR_DUAL_IF ? VBDR_DUAL_IQ : VBDR_SINGLE_IQ);
-    h->nSpectrum = (uint16_t)vbdr_spectrum_count((int)h->nSamples);
-    h->first = h->pktIdx == 0 ? 0 : h->nSamples;   /* store IF after the I,Q pairs */
+    h->nSamples = h->pktIdx == 0 ? n : 0;
+    h->nSpectrum = VBDR_IF;
     h->prfNumber = vbdr_get16(d + 16);
     h->az = (float)(vbdr_get16(d + 18) * (360.0 / 65536.0));
     h->prevPrt_us = vbdr_get16(d + 24);
@@ -240,13 +239,15 @@ static int same_layout(const PacketHeader *a, const PacketHeader *b)
     if (a->nSpectrum && (a->prfNumber != b->prfNumber || a->az != b->az ||
         a->prevPrt_us != b->prevPrt_us || a->codeIndex != b->codeIndex || a->rfIndex != b->rfIndex))
         return 0;                                     /* conflicting TVR system parameters */
-    return a->pktCount == b->pktCount && a->nSamples == b->nSamples && a->nCh == b->nCh;
+    return a->pktCount == b->pktCount && a->nCh == b->nCh &&
+           (a->nSamples == b->nSamples || !a->nSamples || !b->nSamples);
 }
 
 /* Starts the reception of a new PRI. Returns 0 if its buffer cannot be allocated. */
 static int start_pri(UdpInput *in, const PacketHeader *h)
 {
-    size_t need = (size_t)h->nSamples * h->nCh * 2 + h->nSpectrum;   /* int16 values */
+    const size_t n = h->nSamples ? h->nSamples : VBDR_SINGLE_IQ;  /* enough for either IQ packet */
+    size_t need = n * h->nCh * 2 + h->nSpectrum;   /* int16 values */
 
     in->hdr = *h;
     in->havePulse = 1;
@@ -343,6 +344,14 @@ static int add_packet(UdpInput *in, const PacketHeader *h, size_t len, PriData *
     in->got[h->pktIdx] = 1;
     int16_t *out = in->buf + 2 * (size_t)h->first;
     if (tvr) {
+        if (h->pktIdx == 1) {
+            out = in->buf + 2 * in->hdr.nSamples;
+        } else if (!in->hdr.nSamples) {
+            /* IF arrived first and occupies the front of the buffer. */
+            in->hdr.nSamples = h->nSamples;
+            memmove(in->buf + 2 * h->nSamples, in->buf, in->bytesReceived);
+            in->priBytes = in->bytesReceived + payload;
+        }
         const uint8_t *p = in->dgram + VBDR_HEADER_BYTES;
         for (size_t k = 0; k < payload / 2; k++) out[k] = (int16_t)vbdr_get16(p + 2 * k);
     } else {

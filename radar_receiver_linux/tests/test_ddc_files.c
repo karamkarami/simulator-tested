@@ -286,15 +286,15 @@ static void test_tvr(void)
     CHECK(ddc_vbdr_count(1940, &bytes) == 0 && bytes == 0);
     for (int single = 0; single <= 1; single++) {
         DdcPri p = { 0 };
-        p.nSamples = single ? 2221 : 1939;
+        p.nSamples = single ? 2240 : 1939;
         p.nCh = 2;
-        p.nSpectrum = single ? 600 : 1200;
+        p.nSpectrum = 15240;
         p.ddcFs_Hz = 2e6f;
         p.ddcT0_s = single ? -42.75e-6f : -62.75e-6f;
         p.pulseNumber = 0x87654321;
         p.prfNumber = 0x1234;
         p.az_deg = -90;
-        p.prevPri_s = 1185e-6;
+        p.prevPri_s = single ? 1285e-6 : 1185e-6;
         p.codeIndex = 3;
         p.rfIndex = 28;
         p.iq = calloc((size_t)4 * p.nSamples, sizeof(int16_t));
@@ -309,7 +309,7 @@ static void test_tvr(void)
         for (int i = 0; i < p.nSpectrum; i++) p.spectrum[i] = (int16_t)(-257 + i);
         uint32_t len[2] = { 0 };
         CHECK(ddc_make_vbdr(&p, data, len) == 2);
-        CHECK(len[0] == (single ? 8964u : 7836u) && len[1] == (single ? 1280u : 2480u));
+        CHECK(len[0] == (single ? 9040u : 7836u) && len[1] == 30560u);
         CHECK(bytes == len[0] + len[1]);
         const unsigned char expected[80] = {
             0x21,0x43,0x65,0x87, 0,0,0,0, 1,0,0,0, 0,0,0,0,
@@ -322,6 +322,7 @@ static void test_tvr(void)
             const unsigned char *d = data + (i ? len[0] : 0);
             unsigned char hdr[80];
             memcpy(hdr, expected, sizeof hdr);
+            if (single) hdr[24] = hdr[25] = 0x05;      /* 1285 us, little endian */
             const int n = i ? p.nSpectrum : p.nSamples;
             hdr[10] = (unsigned char)i;
             hdr[12] = (unsigned char)n;
@@ -344,7 +345,7 @@ static void test_tvr(void)
             udp_input_set_format(in, UDP_FORMAT_VBDR);
             CHECK(udp_input_next(in, &pri, 0) == 1);
             CHECK(pri.nSamples == p.nSamples && pri.nCh == 1 && pri.pulseNumber == p.pulseNumber);
-            CHECK(pri.prfNumber == p.prfNumber);
+            CHECK(pri.prfNumber == p.prfNumber && fabs(pri.prevPrt_s - p.prevPri_s) < 1e-12);
             CHECK(pri.iq && memcmp(pri.iq, p.iq, 4u * p.nSamples) == 0);
             CHECK(pri.nSpectrum == p.nSpectrum && pri.spectrum &&
                   memcmp(pri.spectrum, p.spectrum, 2u * p.nSpectrum) == 0);
@@ -547,34 +548,58 @@ static int count_ddc_files(const char *folder)
     return n;
 }
 
+static void switch_tvr_mode(void *arg)
+{
+    RadarConfig *cfg = arg;
+    cfg->radarMode = 1;
+    cfg->meanPri_s = 1285e-6;
+}
+
 /* A TVR DDC log can be sent again without losing the IF channel or the
  * zero-based RF/code settings. The input slot is reused after logger_end_pri. */
 static void test_tvr_log(const RadarConfig *cfg)
 {
     char err[512];
-    Logger *log = logger_start("test_log_dir", "tvr", LOG_DDC, cfg, NULL, err, sizeof err);
+    RadarConfig active = *cfg;
+    active.radarMode = 0;
+    active.meanPri_s = 1185e-6;
+    Logger *log = logger_start("test_log_dir", "tvr", LOG_DDC, &active, NULL, err, sizeof err);
     CHECK(log != NULL);
     if (!log) return;
-    int16_t iq[2 * 1939] = { -321, 407 }, spec[1200] = { -32768, 32767 };
+    int16_t iq[2 * 2240] = { -321, 407 }, spec[15240] = { -32768, 32767 };
+    spec[12240] = 742; spec[15239] = -51;     /* first and last samples of the noise gate */
     PriData d = {0};
     d.format = UDP_FORMAT_VBDR;
     d.nSamples = 1939; d.nCh = 1; d.iq = iq;
-    d.nSpectrum = 1200; d.spectrum = spec;
+    d.nSpectrum = 15240; d.spectrum = spec;
     d.ddcFs_Hz = 2e6f; d.ddcT0_s = -62.75e-6f;
-    d.pulseNumber = 1; d.prevPrt_s = 1185e-6; d.codeIndex = 3; d.rfIndex = 28;
+    d.pulseNumber = 1; d.prevPrt_s = 1185e-6; d.curPrt_s = 1185e-6; d.codeIndex = 3; d.rfIndex = 28;
     d.prfNumber = 65535;
     logger_begin_pri(log, &d);
     logger_end_pri(log);
-    iq[0] = spec[0] = 0;
+    iq[0] = spec[0] = spec[12240] = spec[15239] = 0;
     LoggerStats stats;
-    logger_stop(log, &stats);
+    /* The old mode's final job must be written before its axes are replaced. */
+    logger_when_idle(log, switch_tvr_mode, &active);
+    logger_stats(log, &stats);
     CHECK(stats.files == 1 && stats.errors == 0);
+    d.nSamples = 2240; d.ddcT0_s = -42.75e-6f;
+    d.pulseNumber = 2; d.prfNumber = 0; d.time_s = 1185e-6;
+    d.prevPrt_s = 1185e-6; d.curPrt_s = 1285e-6;
+    logger_begin_pri(log, &d);
+    logger_end_pri(log);
+    logger_stop(log, &stats);
+    CHECK(stats.files == 2 && stats.errors == 0);
     DdcPri p = {0};
     CHECK(ddc_load("test_log_dir/tvr/ddc/ddc_0000001.mat", &p, err, sizeof err) == 0);
     CHECK(p.nSamples == 1939 && p.nCh == 1 && p.iq && p.iq[0] == -321 && p.iq[1] == 407);
-    CHECK(p.nSpectrum == 1200 && p.spectrum[0] == -32768 && p.spectrum[1] == 32767);
+    CHECK(p.nSpectrum == 15240 && p.spectrum[0] == -32768 && p.spectrum[1] == 32767);
+    CHECK(p.spectrum[12240] == 742 && p.spectrum[15239] == -51);
     CHECK(p.codeIndex == 3 && p.rfIndex == 28 && fabs(p.prevPri_s - 1185e-6) < 1e-12);
-    CHECK(p.prfNumber == 65535);
+    CHECK(p.prfNumber == 65535 && fabs(p.pri_s - 1185e-6) < 1e-12);
+    CHECK(ddc_load("test_log_dir/tvr/ddc/ddc_0000002.mat", &p, err, sizeof err) == 0);
+    CHECK(p.nSamples == 2240 && p.prfNumber == 0 && fabs(p.prevPri_s - 1185e-6) < 1e-12);
+    CHECK(fabs(p.pri_s - 1285e-6) < 1e-12);
     ddc_free(&p);
 }
 

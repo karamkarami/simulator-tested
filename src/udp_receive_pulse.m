@@ -73,12 +73,13 @@ while isempty(parts{1}) || isempty(parts{2})
         continue
     end
     j = meta(6) + 1;
+    % Only IQ identifies the mode. The shared IF packet may arrive first.
     if j == 1
-        m = find([layouts.nDdc] == meta(7));
-    else
-        m = find([layouts.nSpectrum] == meta(7));
+        m = find([layouts.nDdc] == meta(7), 1);
+        if isempty(m) || layouts(m).packetBytes(1) ~= numel(pkt), continue; end
+    elseif meta(7) ~= layouts(1).nSpectrum || layouts(1).packetBytes(2) ~= numel(pkt)
+        continue
     end
-    if isempty(m) || layouts(m).packetBytes(j) ~= numel(pkt), continue; end
 
     id = meta(1) + 65536*meta(2);
     fields = par([1 2 5 9 10]);                  % shared system parameters
@@ -86,11 +87,11 @@ while isempty(parts{1}) || isempty(parts{2})
         if ~isempty(frame) && mod(id - frame, 2^32) >= 2^31, continue; end
         frame = id;                              % discard an incomplete older frame
         parts = cell(1, 2);
-        layoutIndex = m;
         common = fields;
-    elseif m ~= layoutIndex || ~isequal(fields, common) || ~isempty(parts{j})
+    elseif ~isequal(fields, common) || ~isempty(parts{j})
         continue
     end
+    if j == 1, layoutIndex = m; end
     parts{j} = typecast(words(41:end), 'int16');
     params{j} = par;
 end

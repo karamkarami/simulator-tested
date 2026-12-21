@@ -4,8 +4,8 @@ function ok = test_new_options()
 %   matched filter and Doppler outputs, and the same receiver configuration from
 %   MATLAB (export_receiver_config) and from the C program radar_export_config.
 %
-%   1) cfg.proc.cpiMode: 'auto' gives the beam dwell (96 pulses), 'manual' cfg.proc.cpiLength
-%      (and its FFT length), an unknown mode stops with a message
+%   1) cfg.proc.cpiMode: mode 0 defaults to 128 pulses in 'manual', 'auto' gives the beam
+%      dwell (96 pulses), a manual override changes the FFT length, an unknown mode stops
 %   2) cfg.mti.maxRange_m: a stationary echo before the limit is cancelled, one beyond it
 %      stays at zero Doppler; the noise floor is flat on both sides (own noise gain)
 %   3) cfg.wave.long.enable = false: the short-pulse window runs to cfg.rx.maxRange_m, a
@@ -43,6 +43,10 @@ base.io.outFolder = fullfile(root, 'output', 'test_new_options');
 
 %% 1) CPI length
 c = base;
+s = setup_radar(c);
+ok = check(strcmp(s.cpi.mode, 'manual') && s.cpi.length == 128 && s.dop.nfft == 128, ...
+           sprintf('mode 0 default CPI: %s, %d pulses, FFT %d', s.cpi.mode, s.cpi.length, s.dop.nfft)) && ok;
+c.proc.cpiMode = 'auto';
 s = setup_radar(c);
 ok = check(s.cpi.length == 96 && strcmp(s.cpi.mode, 'auto'), sprintf('cpiMode auto: %d pulses', s.cpi.length)) && ok;
 c.proc.cpiMode = 'manual';  c.proc.cpiLength = 64;
@@ -194,6 +198,8 @@ if exist(exe, 'file')
                   'wave.short.fc_Hz', 178e6; 'wave.long.fc_Hz', 178e6}
              'cfg.modes.active = 1; cfg = apply_radar_mode(cfg); cfg.udp.format = ''vbdr''; cfg.board.operationMode = 0;', ...
                  {'modes.active', 1; 'udp.format', 'vbdr'; 'board.operationMode', 0}
+             'cfg.modes.active = 1; cfg = apply_radar_mode(cfg);', {'modes.active', 1}
+             'cfg.proc.cpiMode = ''auto'';', {'proc.cpiMode', 'auto'}
              'cfg.proc.cpiMode = ''manual''; cfg.proc.cpiLength = 64;', {'proc.cpiMode', 'manual'; 'proc.cpiLength', 64}
              'cfg.mti.maxRange_m = 50e3;', {'mti.maxRange_m', 50e3}
              'cfg.wave.long.enable = false;', {'wave.long.enable', false}

@@ -10,7 +10,7 @@ function stats = replay_ddc_udp(folder, varargin)
 %                       or cfg.udp.vbdr.port for TVR)
 %     'payloadBytes'    DDC bytes per RDDC datagram (cfg.udp.payloadBytes)
 %     'format'   cfg.udp.format  'rddc' or 'vbdr'. TVR sends element 1 and
-%                       hdr.spectrum in separate datagrams. IQ-only files
+%                       hdr.spectrum (spectrum then noise) in separate datagrams. IQ-only files
 %                       use zeros for the missing IF signal. Each record
 %                       selects mode 0 or 1 by the number of I/Q samples.
 %     'board'    true   VBDR: answer the board commands
@@ -46,7 +46,7 @@ function stats = replay_ddc_udp(folder, varargin)
 %     over 2.5 Gbit/s. Use localhost or 10 Gbit Ethernet and consider
 %     'payloadBytes' 65400 to send only six datagrams per PRI.
 %   * TVR datagrams are fixed in size. The network must support IP
-%     fragmentation or a sufficiently large MTU (up to 8964 payload bytes).
+%     fragmentation or a sufficiently large MTU (up to 30560 payload bytes).
 %   * Reading a file can take longer than one PRI; preload the files
 %     ('preloadMB') when the idle time is too short to read them.
 %   stats.late_s shows whether the timing was kept. For exact real-time
@@ -175,7 +175,7 @@ for k = 1:nPri
         nBytes = nBytes + numel(p.packets{j});
     end
     nDatagrams = nDatagrams + nPkt;
-    if ~isempty(board), board = board_sim_poll(board); end   % even with the 1185 us PRI
+    if ~isempty(board), board = board_sim_poll(board); end
 
     if opt.verbose && toc(clk) > tNextPrint
         fprintf('  PRI %d of %d (pulse %d), max delay so far %.3f ms\n', k, nPri, p.pulseNumber, 1e3*max(late(1:k)));

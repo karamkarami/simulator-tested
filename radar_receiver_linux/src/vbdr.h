@@ -10,13 +10,26 @@
 enum {
     VBDR_PORT = 7121,
     VBDR_HEADER_BYTES = 80,
-    VBDR_DUAL_IQ = 1939, VBDR_DUAL_IF = 1200,
-    VBDR_SINGLE_IQ = 2221, VBDR_SINGLE_IF = 600
+    VBDR_DUAL_IQ = 1939, VBDR_SINGLE_IQ = 2240,
+    VBDR_DUAL_SPECTRUM_US = 1000, VBDR_SINGLE_SPECTRUM_US = 1128,
+    VBDR_SPECTRUM_DURATION_US = 102, VBDR_NOISE_DURATION_US = 25,
+    VBDR_IF = (VBDR_SPECTRUM_DURATION_US + VBDR_NOISE_DURATION_US) * 120
 };
+
+/* Both modes send the full spectrum and noise gates in one 120 MHz IF packet. */
+static inline int vbdr_spectrum_start_us(int nDdc)
+{
+    return nDdc == VBDR_DUAL_IQ ? VBDR_DUAL_SPECTRUM_US : VBDR_SINGLE_SPECTRUM_US;
+}
+
+static inline double vbdr_noise_end_s(int nDdc)
+{
+    return (vbdr_spectrum_start_us(nDdc) + VBDR_SPECTRUM_DURATION_US + VBDR_NOISE_DURATION_US) * 1e-6;
+}
 
 static inline int vbdr_spectrum_count(int nDdc)
 {
-    return nDdc == VBDR_DUAL_IQ ? VBDR_DUAL_IF : nDdc == VBDR_SINGLE_IQ ? VBDR_SINGLE_IF : 0;
+    return nDdc == VBDR_DUAL_IQ || nDdc == VBDR_SINGLE_IQ ? VBDR_IF : 0;
 }
 
 /* The 2 MHz DDC samples are centred half a sample after the represented
@@ -59,7 +72,7 @@ static inline int vbdr_valid(const uint8_t *d, size_t len)
         return 0;
     const int sub = vbdr_get16(d + 10), n = vbdr_get16(d + 12);
     if (sub == 0) return vbdr_spectrum_count(n) != 0 && len == VBDR_HEADER_BYTES + 4u * n;
-    return sub == 1 && (n == VBDR_DUAL_IF || n == VBDR_SINGLE_IF) && len == VBDR_HEADER_BYTES + 2u * n;
+    return sub == 1 && n == VBDR_IF && len == VBDR_HEADER_BYTES + 2u * n;
 }
 
 #endif

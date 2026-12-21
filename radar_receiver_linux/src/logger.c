@@ -510,8 +510,8 @@ static void release_held(Logger *L, const PriData *next)
     if (next && next->pulseNumber == h->pulseNumber + 1 && next->time_s > h->time_s) {
         h->pri_s = next->time_s - h->time_s;
         L->lastPri_s = h->pri_s;
-    } else {
-        h->pri_s = L->lastPri_s;                         /* a gap or the end: the previous PRI */
+    } else if (!(h->pri_s > 0)) {                       /* gap or end and no current PRT estimate */
+        h->pri_s = L->lastPri_s > 0 ? L->lastPri_s : L->cfg->meanPri_s;
     }
     L->held = NULL;
     enqueue(L, h);
@@ -527,6 +527,7 @@ void logger_begin_pri(Logger *L, const PriData *pri)
     j->scanNumber = pri->scanNumber;
     j->staggerIndex = pri->staggerIndex;
     j->time_s = pri->time_s;
+    if (pri->format == UDP_FORMAT_VBDR) j->pri_s = pri->curPrt_s;
     j->az_deg = pri->az_deg;
     j->ddcFs_Hz = pri->ddcFs_Hz;
     j->ddcT0_s = pri->ddcT0_s;
@@ -670,6 +671,9 @@ void logger_stop(Logger *L, LoggerStats *final)
 void logger_when_idle(Logger *L, void (*fn)(void *), void *arg)
 {
     if (!L) { fn(arg); return; }
+    /* The held block also needs the old range and Doppler axes before the config swap. */
+    release_held(L, NULL);
+    L->lastPri_s = 0;
     mutex_lock(&L->lock);
     while (L->head || L->writing) {                     /* the queued files first */
         mutex_unlock(&L->lock);

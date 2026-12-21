@@ -102,32 +102,45 @@ c.modes.active = 0;  c = apply_radar_mode(c);
 ok = report('back to mode 0: both sub-pulses and the phase codes again', c.wave.short.enable && ...
             c.wave.long.enable && strcmp(c.wave.short.type, 'phasecode')) && ok;
 
-%% TVR diagrams and wire indices. Independent expectations, including the truncated F2 tail.
+%% TVR diagrams and wire indices, including the complete F2 receive gate.
 for k = 0:1
     c = cfg;  c.modes.active = k;  c = apply_radar_mode(c);
     c.console.enable = false;  c.udp.format = 'vbdr';
     s = setup_radar(c);
-    assert(s.pri == 1185e-6 && s.fsOut == 2e6 && s.chDbf == 1 && ~s.dbf.enabled);
+    assert(s.fsOut == 2e6 && s.chDbf == 1 && ~s.dbf.enabled);
+    assert(strcmp(c.proc.cpiMode, 'manual') && c.proc.cpiLength == 128);
+    assert(strcmp(s.cpi.mode, 'manual') && s.cpi.length == 128 && s.cpi.rowLen == 126 && s.dop.nfft == 128);
     assert(s.vbdr.port == 7121 && s.vbdr.nPackets == 2);
     if k == 0
+        assert(s.pri == 1185e-6 && round(1/s.pri) == 844 && c.rx.maxRange_m == 100050);
         assert(isequal(s.pulseOn, [true true]) && s.nDdc == 1939);
         assert(s.wave.short.tTx_s == 0 && s.wave.short.width_s == 13e-6);
         assert(s.wave.long.tTx_s == 180e-6 && s.wave.long.width_s == 58e-6);
         assert(isequal(s.rxWindow_s.short, [18e-6 76e-6]) && isequal(s.rxWindow_s.long, [243e-6 905e-6]));
         assert(isequal(s.wave.short.rxIdx, 163:278) && isequal(s.wave.long.rxIdx, 613:1936));
-        assert(s.vbdr.nSpectrum == 1200 && s.vbdr.spectrumStart_s == 1000e-6);
+        assert(s.vbdr.spectrumStart_s == 1000e-6);
         zero = [127 487];  tx = [0 180e-6];
     else
-        assert(isequal(s.pulseOn, [false true]) && s.nDdc == 2221 && isempty(s.wave.short.rxIdx));
-        assert(s.wave.long.tTx_s == 0 && s.wave.long.width_s == 71e-6);
-        assert(isequal(s.rxWindow_s.long, [76e-6 1071e-6]) && isequal(s.wave.long.rxIdx, 239:2221));
-        assert(s.vbdr.nSpectrum == 600 && s.vbdr.spectrumStart_s == 1100e-6);
+        assert(s.pri == 1285e-6 && round(1/s.pri) == 778 && c.rx.maxRange_m == 150000);
+        assert(isequal(s.pulseOn, [false true]) && s.nDdc == 2240 && isempty(s.wave.short.rxIdx));
+        assert(s.wave.long.tTx_s == 0 && s.wave.long.width_s == 77e-6);
+        assert(isequal(s.rxWindow_s.long, [82e-6 1077e-6]) && isequal(s.wave.long.rxIdx, 251:2240));
+        assert(s.vbdr.spectrumStart_s == 1128e-6);
+        assert(~c.rx.clipToRecord && numel(s.wave.long.rxIdx) == 1990 && s.wave.long.nRange == 1837);
+        assert(max(abs(s.wave.long.delay_s([1 end]) - [82 1000]*1e-6)) <= 0.5/s.fs + 1e-12);
+        rddc = c; rddc.udp.format = 'rddc';
+        r = setup_radar(rddc);
+        assert(r.nDdc == s.nDdc && isequal(r.wave.long.rxIdx, s.wave.long.rxIdx));
+        assert(r.ddcT0_s == s.ddcT0_s && isequal(r.wave.long.delay_s, s.wave.long.delay_s));
         zero = 87;  tx = 0;
     end
+    txWidth = s.wave.long.width_s + s.wave.short.enable * s.wave.short.width_s;
+    assert(abs(txWidth / s.pri - 0.06) < 1e-4);
     assert(isequal(s.vbdr.zeroDelayIdx, zero));
     assert(all(abs(s.tDdc(zero).' - 0.5/s.fsOut - tx) <= 0.5/s.fs + 1e-12));
-    assert(abs(s.vbdr.spectrumEnd_s - s.vbdr.spectrumStart_s - 50e-6) < 1e-12);
+    assert(abs(s.vbdr.spectrumEnd_s - s.vbdr.spectrumStart_s - 102e-6) < 1e-12);
     assert(abs(s.vbdr.noiseEnd_s - s.vbdr.spectrumEnd_s - 25e-6) < 1e-12);
+    assert(s.vbdr.nSpectrumGate == 12240 && s.vbdr.nNoise == 3000 && s.vbdr.nSpectrum == 15240);
 end
 ok = report('TVR modes 0 and 1: TX, RX, zero delays, spectrum and noise gates', true) && ok;
 
@@ -164,6 +177,7 @@ ok = report('refused: short-pulse chips of 0.25 us (shorter than the 0.5 us DDC 
 %% 4) scan-to-scan PRF: settings per PRF, schedule, header
 c = base;
 c.prf.mode = 'scan2scan';
+c.proc.cpiMode = 'auto';   % exercise the beam-dwell calculation for each PRF
 c.sim.nScans = 3;
 s = setup_radar(c);
 st = load(c.files.scan2scan);
@@ -247,10 +261,10 @@ noneInConfig = isempty(regexp(txt, '(?m)^cfg\.(proc|mti|cfar|prune|report|extrac
 ok = report(sprintf('every mode file sets the same %d settings (processing chain, timing, files); radar_config.m none', ...
             numel(setsOf{1})), fieldsOk && noneInConfig) && ok;
 c = cfg;
-c.cfar.type = 'os';  c.track.method = 'pmbm';  c.proc.cpiMode = 'manual';  c.rx.stc.enable = false;
+c.cfar.type = 'os';  c.track.method = 'pmbm';  c.proc.cpiMode = 'auto';  c.rx.stc.enable = false;
 c = apply_radar_mode(c);
 ok = report('apply_radar_mode replaces changed processing settings (CFAR, tracker, CPI, STC) by those of the mode', ...
-            strcmp(c.cfar.type, 'ca') && strcmp(c.track.method, 'ekf') && strcmp(c.proc.cpiMode, 'auto') && ...
+            strcmp(c.cfar.type, 'ca') && strcmp(c.track.method, 'ekf') && strcmp(c.proc.cpiMode, 'manual') && ...
             c.rx.stc.enable) && ok;
 % a mode of its own: mode 5 from a folder earlier on the path
 tmp = tempname();  mkdir(tmp);
@@ -552,7 +566,7 @@ ok = report(sprintf(['time-varying MTI: every output with the weights of its old
             max(abs(y - yRef)) < 1e-12 && max(abs(dc)) < 1e-12 && ratio < -20) && ok;
 
 %% 15) antenna rotation speed of the mode
-cr = cfg;
+cr = cfg;  cr.proc.cpiMode = 'auto';
 rpmOk = true;
 for rpm = cr.ant.availableRpm
     cr.ant.rpm = rpm;

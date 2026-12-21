@@ -28,8 +28,8 @@ typedef struct {
     int16_t *iq;                /* I, Q pairs, sample after sample, channel after channel */
     int      codeIndex, rfIndex, prtIndex; /* zero-based TVR settings            */
     int      prfNumber;          /* independent PRF number in board recordings */
-    int      nSpectrum;          /* real IF values, 0 if absent from the file    */
-    int16_t  spectrum[VBDR_DUAL_IF];
+    int      nSpectrum;          /* spectrum and noise IF, 0 if absent from file */
+    int16_t  spectrum[VBDR_IF];
     size_t   capacity;          /* int16 values allocated in iq                 */
 } DdcPri;
 

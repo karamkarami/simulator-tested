@@ -16,8 +16,7 @@ if strcmp(u.format, 'vbdr')
         u.port = u.vbdr.port;
     end
     u.vbdr = vbdr;
-    % A recording can change modes. MATLAB must never split the larger
-    % IQ packet when the first frame happens to be the shorter dual mode.
+    % Keep each IQ or IF packet in a single datagram, even across mode changes.
     modes = [udp_vbdr_layout(0), udp_vbdr_layout(1)];
     datagramSize = max([modes.packetBytes]);
 else

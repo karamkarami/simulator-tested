@@ -27,7 +27,7 @@ cfg.modes.name = 'medium_mode';         % name of the mode (run summary, receive
 
 %% TVR dual pulse, times from the PRI trigger in us
 % F1 TX [0,13), RX [18,76). F2 TX [180,238), RX [243,905).
-% Spectrum [1000,1050), noise [1050,1075). 6% duty cycle.
+% Spectrum [1000,1102), noise [1102,1127). 6% duty cycle.
 % At 2 MHz, zero delay is at samples 127 and 487 (one-based). The
 % reference is evaluated at sample centres, 0.25 us into each cell.
 % Pulse compression: LFM with the Taylor-windowed matched filter; a phase
@@ -164,14 +164,9 @@ cfg.proc.rangeWindow        = 'taylor'; % range window: weighting of the LFM mat
 cfg.proc.rangeWindowSll_dB  = -35;      % Taylor / Chebyshev: peak sidelobe level [dB]
 cfg.proc.rangeWindowNbar    = 4;        % Taylor: nearly constant sidelobes next to the mainlobe
 cfg.proc.rangeWindowBeta    = 6;        % Kaiser: beta
-cfg.proc.cpiMode      = 'auto'; % pulses per CPI buffer: 'auto' from the radar parameters (the pulses
-                               % arriving while a target is in the 3 dB azimuth beam:
-                               % round(beamwidth / (rotation rate * PRI)) = 96), or 'manual':
-                               % cfg.proc.cpiLength below
-cfg.proc.cpiLength    = 96;   % pulses per CPI buffer with cpiMode = 'manual' (ignored with 'auto'; with a
-                               % staggered PRF rounded down to whole stagger periods)
-cfg.proc.nfft         = [];    % Doppler FFT length ([] = next power of 2: of the pulses in the buffer
-                               % with a fixed PRF (96 -> 128), of the samples per row when staggered (28 -> 32))
+cfg.proc.cpiMode      = 'manual'; % 'manual' uses cpiLength, 'auto' uses the 3 dB beam dwell time
+cfg.proc.cpiLength    = 128;      % pulses per CPI, rounded down to whole periods for staggered PRF
+cfg.proc.nfft         = [];       % [] selects the next power of two for the CPI or deinterleaved row
 cfg.proc.dopplerWindow = 'hamming'; % window of the Doppler FFT: 'rect', 'hamming', 'hann', 'blackman',
                                % 'blackmanharris', 'taylor', 'chebyshev' or 'kaiser' (its mainlobe, e.g. +-2 bins x
                                % nfft/samples for Hamming and Hann, +-3 Blackman, +-1 rect, sets the MTI notch width)

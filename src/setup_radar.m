@@ -336,15 +336,16 @@ if sys.ddcRecord.manual
         error(['The manual DDC record (cfg.rx.nDdc = %d samples from cfg.rx.ddcT0_s = %.2f us) ends at %.1f us, ', ...
                'after the shortest PRI (%.1f us).'], nSet, (m0/fs + halfSpan)*1e6, recEnd*1e6, priMin*1e6);
     end
+    % A receive gate may end at the right edge of the final DDC cell.
+    % Its centre is rounded to the ADC grid, within half an ADC period.
+    ddcEnd = m0/fs + halfSpan + (nSet - 0.5)/sys.fsOut;
+    clip = isfield(cfg.rx, 'clipToRecord') && cfg.rx.clipToRecord;
     for i = 1:2
         nm = {'short', 'long'};
         iv = rxIv.(nm{i});
-        % TVR single pulse has a nominal gate extending beyond the IQ record.
-        % The intersection below includes only samples present in that record.
-        clip = isfield(cfg.rx, 'clipToRecord') && cfg.rx.clipToRecord;
-        if sys.pulseOn(i) && rxSet.(nm{i})(2) && iv(2) > recEnd - halfSpan + 1e-12 && ~clip
+        if sys.pulseOn(i) && rxSet.(nm{i})(2) && iv(2) > ddcEnd + 0.5/fs + 1e-12 && ~clip
             error(['cfg.wave.%s.rxEnd_s = %.2f us is after the last DDC sample of the manual record ', ...
-                   '(%.2f us: cfg.rx.nDdc, cfg.rx.ddcT0_s).'], nm{i}, iv(2)*1e6, (recEnd - halfSpan)*1e6);
+                   '(%.2f us: cfg.rx.nDdc, cfg.rx.ddcT0_s).'], nm{i}, iv(2)*1e6, ddcEnd*1e6);
         end
     end
 end

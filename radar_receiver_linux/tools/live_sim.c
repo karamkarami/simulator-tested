@@ -345,7 +345,7 @@ typedef struct {
     uint64_t gen;
     int      nDdc, nCh;
     int16_t *iq;          /* I, Q pairs, channel after channel                     */
-    int16_t  spectrum[VBDR_DUAL_IF];  /* TVR real IF samples for this PRI       */
+    int16_t  spectrum[VBDR_IF];  /* TVR real IF samples for this PRI       */
     size_t   cap;
 } Slot;
 
@@ -587,7 +587,8 @@ static void *producer_main(void *arg)
 }
 
 /* Stops the producers, sets up the new settings and goes on from the PRI after the last one sent. */
-static void live_reconfigure(Live *L, int mode, const ModeSettings *set, double contT, double contAzU, int contPulse)
+static void live_reconfigure(Live *L, int mode, const ModeSettings *set, double contT, double contAzU,
+                             int contPulse, double prevPri)
 {
     mutex_lock(&L->mu);
     L->paused = 1;
@@ -601,7 +602,7 @@ static void live_reconfigure(Live *L, int mode, const ModeSettings *set, double 
     L->nextT = contT;
     L->nextAzU = contAzU;
     L->stPos = 0;
-    L->lastPri = 0;
+    L->lastPri = prevPri;      /* last PRI sent, excluding discarded producer lookahead */
     L->nextK = L->sendK;
     for (int i = 0; i < LIVE_RING; i++) L->ring[i].ready = 0;
     L->paused = 0;
@@ -896,7 +897,7 @@ int main(int argc, char **argv)
                     fflush(stdout);
                     const double azNext = lastPulse ? lastAzU + L.s.rate * lastPri : L.s.az0;
                     const double tNext = lastPulse ? lastT + lastPri : 0;
-                    live_reconfigure(&L, mode, &set, tNext, azNext, lastPulse + 1);
+                    live_reconfigure(&L, mode, &set, tNext, azNext, lastPulse + 1, lastPri);
                 }
             }
         }

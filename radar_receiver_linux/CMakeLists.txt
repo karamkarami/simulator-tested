@@ -347,8 +347,8 @@ if(RADAR_BUILD_TESTS)
         elseif(variant STREQUAL "tomht")
             set(stmt "cfg.track.method = 'tomht';")
         elseif(variant STREQUAL "scan2scan")
-            # scan-to-scan PRF: one set of slow-time settings per PRF, the switch (test_core)
-            set(stmt "cfg.prf.mode = 'scan2scan';")
+            # Keep exercising CPI length changes at a scan boundary even with manual mode defaults.
+            set(stmt "cfg.prf.mode = 'scan2scan'; cfg.proc.cpiMode = 'auto';")
         elseif(variant STREQUAL "lfm_mode")
             # radar mode 1 (single LFM pulse) selected after radar_config.m
             set(stmt "cfg.modes.active = 1; cfg = apply_radar_mode(cfg);")
@@ -409,6 +409,25 @@ if(RADAR_BUILD_TESTS)
              --out ${CMAKE_CURRENT_BINARY_DIR}/short_ddc --set "cfg.ddc.outputRate_Hz = 4e6;")
     set_tests_properties(reject_short_ddc_record PROPERTIES
                          PASS_REGULAR_EXPRESSION "cfg.wave.long.rxEnd_s is after the last DDC sample")
+
+    # Mode 1's 2240th DDC cell reaches the 1077 us gate edge. One sample less is too short.
+    add_test(NAME reject_short_single_record COMMAND radar_export_config --quiet
+             --set "cfg.modes.active = 1; cfg = apply_radar_mode(cfg); cfg.rx.nDdc = 2239;"
+             --out ${CMAKE_CURRENT_BINARY_DIR}/short_single_record.bin)
+    set_tests_properties(reject_short_single_record PROPERTIES PASS_REGULAR_EXPRESSION "after the last DDC sample")
+
+    # A PRI ending one microsecond before the 25 us noise gate closes must be rejected.
+    foreach(mode IN ITEMS 0 1)
+        if(mode EQUAL 0)
+            set(short_pri_us 1126)
+        else()
+            set(short_pri_us 1254)
+        endif()
+        set(stmt "cfg.modes.active = ${mode}; cfg = apply_radar_mode(cfg); cfg.udp.format = 'vbdr'; cfg.prf.pri_s = ${short_pri_us}e-6;")
+        add_test(NAME reject_tvr_pri_${mode} COMMAND radar_export_config --quiet --set "${stmt}"
+                 --out ${CMAKE_CURRENT_BINARY_DIR}/short_pri_${mode}.bin)
+        set_tests_properties(reject_tvr_pri_${mode} PROPERTIES PASS_REGULAR_EXPRESSION "noise gate")
+    endforeach()
 
     # the board commands and the Radar Settings (localhost, radar_config.m of this project)
     add_executable(test_board tests/test_board.c)

@@ -39,6 +39,7 @@ end
 tests(end+1, :) = {'UDP streaming of the DDC output', @test_udp_stream};
 tests(end+1, :) = {'TVR VBDR stream', @test_vbdr};
 tests(end+1, :) = {'TVR spectrum timing (MATLAB and C)', @test_tvr_generation};
+tests(end+1, :) = {'TVR CPI and range-Doppler maps (MATLAB and C)', @test_tvr_cpi};
 tests(end+1, :) = {'TVR board commands', @test_board};
 tests(end+1, :) = {'DDC recording and replay over UDP with the PRI timing', @test_ddc_replay};
 tests(end+1, :) = {'DDC file generation with parfor (generate_ddc_files)', @test_generate_ddc};

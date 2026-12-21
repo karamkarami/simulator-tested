@@ -1387,7 +1387,7 @@ static void board_check(int isVbdr, int mode, const Wave *wv, int nDdc, double t
                  mode, mode ? VBDR_SINGLE_IQ : VBDR_DUAL_IQ);
         if ((!mode && fabs(wv[0].tTx_s) > 1e-12) || fabs(wv[1].tTx_s - (mode ? 0 : 180e-6)) > 1e-12)
             fail("TVR VBDR transmit times must match the zero-delay indices of mode %d.", mode);
-        if (minPri < (mode ? 1175e-6 : 1075e-6) - 1e-12)
+        if (minPri < vbdr_noise_end_s(nDdc) - 1e-12)
             fail("TVR VBDR requires a PRI covering the noise gate.");
         if (staggerSet > 4) fail("TVR VBDR needs a staggerSet in 1 ... 4.");
         const double fc = wv[1].fc_Hz;
@@ -1897,11 +1897,13 @@ static void export_config(void)
         if (recEnd > minPri + 1e-12)
             fail("The manual DDC record (cfg.rx.nDdc = %d samples from cfg.rx.ddcT0_s = %.2f us) ends at %.1f us, after the "
                  "shortest PRI (%.1f us).", (int)nSet, ((double)m0 / fs + halfSpan) * 1e6, recEnd * 1e6, minPri * 1e6);
+        /* Include the last DDC half-cell and allow for rounding to the ADC grid. */
+        const double ddcEnd = m0 / fs + halfSpan + (nSet - 0.5) / fsOut;
         for (int i = 0; i < 2; i++)
-            if (wv[i].enable && wv[i].rx1Set && wv[i].rx1 > recEnd - halfSpan + 1e-12 &&
+            if (wv[i].enable && wv[i].rx1Set && wv[i].rx1 > ddcEnd + 0.5 / fs + 1e-12 &&
                 !num_or("rx.clipToRecord", 0))
                 fail("cfg.wave.%s.rxEnd_s = %.2f us is after the last DDC sample of the manual record (%.2f us: cfg.rx.nDdc, "
-                     "cfg.rx.ddcT0_s).", names[i], wv[i].rx1 * 1e6, (recEnd - halfSpan) * 1e6);
+                     "cfg.rx.ddcT0_s).", names[i], wv[i].rx1 * 1e6, ddcEnd * 1e6);
     }
     const long n1 = (nAdc - ddc.L1) / ddc.D1 + 1;
     const int nDdc = (int)((n1 - ddc.L2) / ddc.D2 + 1);

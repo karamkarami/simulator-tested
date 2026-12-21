@@ -12,6 +12,8 @@ catch
         rx.kind = 'octave';
     catch
         rx.obj  = javaObject('java.net.DatagramSocket', port);
+        % Leave room for several TVR frames, including the 30560-byte IF packets.
+        rx.obj.setReceiveBufferSize(4*1024*1024);
         rx.obj.setSoTimeout(round(1000*timeout_s));
         rx.kind = 'java';
     end

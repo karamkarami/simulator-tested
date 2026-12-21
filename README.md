@@ -22,7 +22,7 @@ or `radar_receiver_linux/README.md`; below `radar_receiver_<os>`).
 
 ```
  Mode 0: F1 0-13 us | RX 18-76 us | F2 180-238 us | RX 243-905 us
- Mode 1: F2 0-71 us | RX 76-1071 us
+ Mode 1: F2 0-77 us | RX 82-1077 us
  per target: position from its motion -> power from the radar equation (Swerling 1)
  echoes + clutter + Tx leakage (40 dB isolation), 30 MHz IF, 48 elements
  x STC (attenuation over the receive window) + thermal noise
@@ -43,7 +43,7 @@ or `radar_receiver_linux/README.md`; below `radar_receiver_<os>`).
          using QRD-SMI, QRD-RLS or NLMS -> [nBeams x nRange]
  CPI buffer (circular) -> [nBeams x nRange x cpiLength], per enabled pulse
  MTI  fixed PRF: 3-pulse canceller | staggered: weights from file | or an FIR filter from file (cfg.mti.type)
- Doppler fixed: window + FFT 128 (next power of 2 of 96) | staggered: de-interleave, window, FFT 32, NCI,
+ Doppler fixed: window + FFT 128 (126 valid MTI outputs) | staggered: de-interleave, window, FFT 32, NCI,
          or the NUFFT of the whole CPI on a velocity grid (cfg.proc.staggerDoppler = 'nufft')
  CFAR on every range-Doppler map: CA, GO, SO, OS or CE (censored) detector (cfg.cfar.type) with the
          2-D, 1-D range or 1-D Doppler window (cfg.cfar.method),
@@ -219,7 +219,7 @@ refused with a message.)
 | Mode | Name | Sub-pulses | Timing | PRF |
 |---|---|---|---|---|
 | 0 | `medium_mode` | TVR dual, P4 13 / 58 chips of 1 us with mismatch filters | TX at 0 and 180 us, up to 100.05 km | 1185 us (~844 Hz) |
-| 1 | `lfm_mode` | TVR single F2, 71 us LFM (1 MHz), Taylor window | TX at 0 us, nominal 150 km | 1185 us (~844 Hz) |
+| 1 | `lfm_mode` | TVR single F2, 77 us LFM (1 MHz), Taylor window | TX at 0 us, nominal 150 km | 1285 us (~778 Hz) |
 | 2 | `long_range_mode` | both LFM (25 / 125 us) | short at 11 us (received 40 - 248 us), long at 321 us (received 533 - 1780 us, to 200 km) | fixed 1.8 ms |
 | 3 ... 7 | `mode_3` ... `mode_7` | Original dual LFM profiles | 25 us at 0, 150 us at 200 us, up to 80 km | fixed 1 kHz |
 
@@ -275,7 +275,7 @@ info = generate_ddc_files(cfg, 8);  % 8 workers -> output/ddc_pulses/ddc_<n>.mat
 cfg = radar_config;                 % new options (all in radar_config.m)
 cfg.wave.long.enable = false;       % sub-pulses on/off ...
 cfg.wave.short.fc_Hz = 165e6;       % ... and on their own carrier ([] = cfg.fc)
-cfg.proc.cpiMode = 'manual';  cfg.proc.cpiLength = 96;   % CPI length 'auto' or 'manual'
+cfg.proc.cpiMode = 'manual';  cfg.proc.cpiLength = 128;   % CPI length 'auto' or 'manual'
 cfg.mti.maxRange_m = 30e3;          % clutter filter only up to 30 km (Inf = everywhere)
 cfg.io.saveMf = true;  cfg.io.saveDoppler = true;        % matched filter / Doppler output per PRI
 cfg.track.method = 'tomht';         % 'ekf', 'pmbm' or 'tomht' (track-oriented MHT, IMM-UKF)
@@ -432,23 +432,28 @@ range-Doppler tab of the PPI follows the Doppler axis of the scan.
 
 ## PRI timeline and range coverage
 
-The TVR modes use a 1185 us PRI (about 844 Hz) with 71 us of
-transmission (6% duty cycle). Gate times in microseconds are relative to
-the trigger. Receive intervals include their start and exclude their end.
+Both TVR modes have approximately 6% duty cycle. Times in microseconds
+are relative to the trigger. Intervals include their start and exclude
+their end. The PRF is the reciprocal of the specified PRI.
 
-| Mode | F1 TX | F1 RX | F2 TX | F2 RX | Spectrum | Noise |
-|---|---|---|---|---|---|---|
-| 0, dual | 0–13 | 18–76 | 180–238 | 243–905 | 1000–1050 | 1050–1075 |
-| 1, single | off | off | 0–71 | 76–1071 | 1100–1150 | 1150–1175 |
+| Mode | PRI | PRF (Hz) | F1 TX | F1 RX | F2 TX | F2 RX | Spectrum | Noise |
+|---|---|---|---|---|---|---|---|---|
+| 0, dual | 1185 | 843.88 | 0–13 | 18–76 | 180–238 | 243–905 | 1000–1102 | 1102–1127 |
+| 1, single | 1285 | 778.21 | off | off | 0–77 | 82–1077 | 1128–1230 | 1230–1255 |
+
+Mode 0 covers nominal ranges of 2.7–9.45 km with F1 and 9.45–100.05 km
+with F2. Mode 1 covers a nominal 12.3–150 km with F2. The exact range
+axis uses the speed of light in `cfg.const.c` and only complete echoes.
 
 The 2 MHz DDC sample indices are one-based. Zero delay corresponds to
 indices 127 and 487 in mode 0 and 87 in mode 1. The filter reference is
 sampled at the centre of each 0.5 us cell. The first sample centres are
-therefore −62.75 and −42.75 us, rounded to the nearest 120 MHz ADC sample.
-Mode 0 uses samples 163–278 and 613–1936. In mode 1 the 2221 samples
-end at a nominal centre of 1067.25 us, before the 1071 us gate end.
-`cfg.rx.clipToRecord` lets the receiver use the intersection (239–2221).
-It tests only complete echoes, giving a final range of about 149.4 km.
+−62.75 and −42.75 us, rounded to the nearest 120 MHz ADC sample.
+Mode 0 uses samples 163–278 and 613–1936.
+
+Mode 1 uses samples 251–2240 in both RDDC and VBDR. These 1990 samples
+cover the entire F2 window and yield 1837 complete echo positions. The
+final one starts at 1000 us (about 149.90 km).
 For a 4 MHz RDDC experiment, set `cfg.rx.manualDdc = false` to size the
 record from the gates. The TVR wire format requires 2 MHz.
 
@@ -802,20 +807,17 @@ there, at the same beam and Doppler, behind very strong far targets.
   `plot_range_profile(rp, wv, 'range'|'delay'|'index')` plots against any
   of them. Set `cfg.display.rangeProfilePulse = <pulse number>` to plot it
   during a run.
-* **CPI and buffers:** the CPI is the time a target stays inside the 3 dB
-  azimuth beam: 4.1 deg / 36 deg/s = 113.9 ms. Each buffer holds the pulses
-  that arrive in that time, `round(CPI / PRI)`: 114 with the fixed PRF. With
-  a staggered PRF the number is reduced to a multiple of the number of PRIs
-  in the stagger: 116 with the default 4-PRI stagger (mean PRI 980 us). The
-  buffers are circular, and MTI, Doppler and CFAR run on every new pulse
-  (`cfg.proc.updateEvery`). `cfg.proc.cpiMode`: `'auto'` (default) derives
-  the number from the radar parameters as above; `'manual'` uses
-  `cfg.proc.cpiLength` (a whole number of pulses; with a staggered PRF
-  rounded down to whole stagger periods). The Doppler FFT length
-  (`cfg.proc.nfft = []`) follows the CPI in both modes; the MTI, the noise
-  gains, the looks and the CFAR factor are derived from it, in MATLAB, in
-  `export_receiver_config` and in `radar_export_config` (older configurations
-  without `cpiMode`: `cpiLength = []` means auto).
+* **CPI and buffers** — Modes 0 and 1 set `cfg.proc.cpiMode = 'manual'`
+  and `cfg.proc.cpiLength = 128` in their mode files. Each enabled pulse
+  has its own circular buffer. An update runs every `cfg.proc.updateEvery`
+  new pulses once the buffer is full. With `'auto'`, the receiver divides
+  the 3 dB beam dwell time by the mean PRI and rounds to the nearest pulse.
+  At 6 rpm with a 4.1 degree beam, this gives 96 pulses in mode 0 and 89
+  in mode 1. Staggered PRF rounds either length down to a whole number of
+  periods. For a requested 128 pulses in mode 0 RDDC, patterns 1, 2 and 4
+  retain 128 pulses and pattern 3 uses 125. The Doppler FFT length
+  (`cfg.proc.nfft = []`), noise gains and CFAR settings follow the effective
+  length in MATLAB and both configuration exporters.
 * **Clutter filter (`cfg.mti.type`):** `'canceller'` (default: the
   three-pulse canceller [1 -2 1], or the stagger weights of
   `inputs/stagger_prf.mat` with a staggered PRF) or `'fir'`: any real FIR
@@ -837,15 +839,15 @@ there, at the same beam and Doppler, behind very strong far targets.
   cancelled: use `cfg.cfar.notchMaxRange_m` (the zero-Doppler bins) together
   with it. Exported as `mtiMaxRange_m`, `noiseGainBypass`; the C receiver
   does the same (`mti.c` and `doppler.c`, test `core` / `core_carriers`).
-* **Doppler:** fixed PRF: 3-pulse canceller (112 outputs), Hamming window
-  and one FFT whose length is the next power of 2 of the number of pulses
-  (114 -> 128). Staggered PRF: the MTI weights of the selected (T, w) pair of
+* **Doppler** — With fixed PRF in modes 0 and 1, the three-pulse canceller
+  produces 126 valid outputs per CPI for a Hamming window and a 128-point
+  FFT. Staggered PRF uses the MTI weights of the selected (T, w) pair of
   the file (`cfg.prf.staggerSet`), applied time-varying (every output with
   the row of the stagger position of its oldest pulse: on clutter moving at
   0.3 m/s the residue is 32 dB below that of [1 -2 1] on the staggered
-  pulses), then de-interleaving into 4 rows of 28 samples (pair 1). Each row is sampled every
-  sum(PRI); it gets a Hamming window and a 32-point FFT (the next power of 2
-  of 28), and |X|^2 is averaged over the rows. The window is a setting of
+  pulses). With pattern 1 in mode 0 RDDC, the latest 124 outputs form four
+  rows of 31 samples, each sampled every sum(PRI). Each row gets a Hamming
+  window and a 32-point FFT. The processor averages |X|^2 over the rows. The window is a setting of
   the mode (`cfg.proc.dopplerWindow`: `'hamming'` (default), `'hann'`,
   `'blackman'`, `'blackmanharris'`, `'taylor'`, `'chebyshev'`, `'kaiser'` or
   `'rect'`, with `dopplerWindowSll_dB`, `dopplerWindowNbar`,
@@ -880,8 +882,8 @@ there, at the same beam and Doppler, behind very strong far targets.
   notch is the window mainlobe of the CPI duration around zero velocity
   (none when zero is not on the grid); the CFAR treats the grid as circular.
   It costs nPoints x MTI outputs complex multiply-adds per cell and update
-  (128 x 114 per cell with the defaults: several times the FFTs of the rows;
-  see the timing panel, `cfg.proc.updateEvery`). The C receiver gets the
+  (128 x 126 per cell in mode 0 with stagger pattern 1). See the timing
+  panel and `cfg.proc.updateEvery`. The C receiver gets the
   matrices (`nufftA`, `nufftBypassGain`, `zeroBin`, `dopplerMethod`).
 * **CFAR:** one of five detectors (`cfg.cfar.type`) with one of three
   windows (`cfg.cfar.method`), each window with its own guard and training
@@ -1480,8 +1482,10 @@ board's documentation, `VBDR_Network_Protocol_for_TVR.pdf`). `cfg.udp.format` of
 
 TVR sends two little-endian UDP datagrams per PRF to port **7121**
 (`cfg.udp.vbdr.port`, or an explicit `--port`). Each has an 80-byte header
-and a signed int16 payload. Allow IP fragmentation or use a suitable jumbo
-MTU. The receiver pairs matching frame numbers in either order. The frame
+and a signed int16 payload. The IF datagram needs IP fragmentation on
+networks with a standard MTU or a 9000-byte jumbo MTU. To avoid fragmentation
+over IPv4, the path MTU must be at least 30588 bytes.
+The receiver pairs matching frame numbers in either order. The frame
 counter advances once per PRI and wraps at 2^32. Incomplete frames and
 duplicate datagrams are discarded. The C receiver ignores frames whose IQ
 length, RF index or active phase code conflicts with the selected settings,
@@ -1489,8 +1493,8 @@ including queued frames during a mode change.
 
 | Mode | Channel 1, subchannel 0 (interleaved I,Q) | Channel 1, subchannel 1 (real IF) |
 |---|---|---|
-| 0 | 1939 complex samples, 7836 bytes total | 1200 samples, 2480 bytes total |
-| 1 | 2221 complex samples, 8964 bytes total | 600 samples, 1280 bytes total |
+| 0 | 1939 complex samples, 7836 bytes total | 15240 samples, 30560 bytes total |
+| 1 | 2240 complex samples, 9040 bytes total | 15240 samples, 30560 bytes total |
 
 | Byte offset | Header content (uint16 except frame number) |
 |---|---|
@@ -1508,11 +1512,20 @@ The simulator sends zero for unused words and the low 16 bits of the
 pulse number for PRF number. The receiver estimates time from previous PRTs,
 frame gaps and the configured PRI sequence. Only element 1 supplies IQ.
 `cfg.rx.nChannelsUsedDbf = []` selects that channel in TVR mode. Use RDDC
-for multichannel beamforming and SLC. The IF channel is for spectroscopy.
-The simulator uses the first 10 or 5 us of the spectrum gate at 120 MHz
-(145 MHz LO, 100 or 200 kHz bin spacing). The subsequent noise gate is
-reserved in the PRI. No third datagram is defined. Compatible DDC files
-without a recorded `hdr.spectrum` replay with zero IF samples.
+for multichannel beamforming and SLC.
+
+Both modes record the two consecutive IF gates in `hdr.spectrum` at
+120 MHz. Samples 1–12240 cover the 102 us spectrum gate (145 MHz LO).
+Samples 12241–15240 are the 25 us noise reference, with thermal and ADC
+noise controlled by the receiver settings. The IQ length identifies the
+mode, even when the IF packet arrives first. IQ-only DDC files replay with
+a zero-filled IF packet. Senders and receivers must both use the updated
+sample counts. Frames with the old lengths are rejected.
+
+On a mode change the first new frame still reports the preceding mode's
+PRT. During looped replay of a raw recording, if the last frame begins a
+new mode, no following header gives its duration. The sender then uses
+the nominal PRI of that mode for the interval to the next loop.
 
 To generate and receive a local stream, run the following in a receiver
 project with a CMake build. Start the last command in another terminal.
@@ -1688,7 +1701,8 @@ budget.
 | `test_phase_code` | phase codes from the file, matched and mismatch filters: the default file with the code / mismatch pairs 1 ... 4 per sub-pulse (code agility, `availableCodes` = [1 2 3 4]), every pair on the target cell with lower sidelobes than its matched filter, cross-code rejection for both the original and the shorter TVR codes; a target through the whole chain lands on its range cell with both (2 and 4 MHz), the mismatch filter has lower sidelobes and less than 1.5 dB loss; a user filter at the DDC rate; 3x mismatch filters: the same DDC output and range cells as the matched filter, targets near the edges of both receive intervals on their cells with lower sidelobes; `run_radar_sim` with default and 3x mismatch filters gives the right plot; the C core test passes with both exported mismatch configurations |
 | `test_udp_stream` | the DDC output of a PRI sent over UDP to localhost is received bit-exact, with its header |
 | `test_vbdr` | TVR header bytes, both channels, mode changes, frame rollover, UDP loopback and recording replay |
-| `test_tvr_generation` | onset and frequency of the late echo at the real IF gate in both modes, with the C generator when built |
+| `test_tvr_generation` | last F2 range cell, spectrum gate edges and noise reference in both modes, including the C generator when built |
+| `test_tvr_cpi` | first two range-Doppler maps at pulses 128 and 129 in both modes, compared with the C receiver when built |
 | `test_board` | TVR register addresses, valid ranges and TCP command replies |
 | `test_ddc_replay` | a short run saves only the DDC files (no raw data); `replay_ddc_udp` sends them to localhost bit-exact, with the PRI timing (median delay below 10 % of the PRI); when built, the C sender `radar_stream_send` sends them (saved with `-v6` and `-v7`) bit-exact as well |
 | `test_generate_ddc` | `generate_ddc_files`: without noise its DDC files equal those of `run_radar_sim` bit by bit (2 and 4 MHz, header included); with noise a pulse gives the same file whatever other pulses are generated (order and number of workers do not matter) |
