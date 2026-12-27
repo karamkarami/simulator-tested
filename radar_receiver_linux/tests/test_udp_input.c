@@ -24,6 +24,8 @@
 #  endif
 #  include <winsock2.h>
 #  include <ws2tcpip.h>
+#  include <direct.h>
+#  define rmdir _rmdir
 typedef SOCKET sock_t;
 #  define BAD_SOCKET   INVALID_SOCKET
 #  define close_socket closesocket
@@ -840,6 +842,123 @@ static void test_vbdr_prt(void)
     CHECK(d.scanNumber == 2 && d.staggerIndex == 2 && fabs(d.time_s - 2435e-6) < 1e-12);
 }
 
+/* Each dump must be fully readable immediately after closing the input.
+ * Exercise the same dispatch and validation path as real UDP. */
+static const char *read_dump(const char *session, const char *name)
+{
+    char path[512];
+    static char text[100000];
+    snprintf(path, sizeof path, "%s/%s", session, name);
+    FILE *f = fopen(path, "rb");
+    CHECK(f != NULL);
+    if (!f) return "";
+    size_t n = fread(text, 1, sizeof text - 1, f);
+    text[n] = 0;
+    CHECK(feof(f) && n > 0);
+    fclose(f);
+    CHECK(remove(path) == 0);
+    return text;
+}
+
+static void test_text_capture(void)
+{
+    const char *root = "udp text test/pri";
+    uint8_t bytes[10000];
+    char dir[2][256], err[256];
+    for (int v = 0; v <= 1; ++v) {
+        FILE *f = fopen(RECORD_FILE, "wb");
+        CHECK(f != NULL);
+        if (!f) return;
+        write_record(f, (const uint8_t *)"ABC", 3);
+        if (!v) {
+            TestPri p = g_a;
+            p.nCh = 1;
+            p.nSamples = 4;
+            p.perPacket = 8;
+            uint32_t n = (uint32_t)make_packet(bytes, &p, 1);
+            put32(bytes, 0, 0);
+            write_record(f, bytes, n);   /* bad magic */
+            put32(bytes, 0, MAGIC);
+            write_record(f, bytes, n - 1);
+            write_record(f, bytes, n);
+            write_record(f, bytes, n);   /* duplicate */
+            make_packet(bytes, &p, 0);
+            put16(bytes, 64, 0x8000);
+            put16(bytes, 66, 0x7fff);
+            write_record(f, bytes, n);
+            put32(bytes, 4, 101);
+            write_record(f, bytes, n);
+            put32(bytes, 4, 102);         /* 101 lost packet 1 */
+            write_record(f, bytes, n);
+            put32(bytes, 4, 100);
+            write_record(f, bytes, n);    /* late */
+            put32(bytes, 4, 103);
+            write_record(f, bytes, n);    /* 102 incomplete */
+            put16(bytes, 16, 1);
+            write_record(f, bytes, n);    /* equal byte totals, but overlapping samples */
+            put32(bytes, 4, 104);
+            write_record(f, bytes, n);    /* 104 incomplete at EOF */
+        } else {
+            for (int mode = 0; mode <= 1; ++mode) {
+                uint32_t id = 200 + mode;
+                uint32_t n = vbdr_packet(bytes, id, mode, 1, 50, 1200);
+                put16(bytes, 22, 0);
+                write_record(f, bytes, n);
+                put16(bytes, 22, 0x5555);
+                write_record(f, bytes, n);    /* IF first */
+                n = vbdr_packet(bytes, id, mode, 0, 51, 1200);
+                write_record(f, bytes, n);    /* conflicting azimuth */
+                put16(bytes, 18, 50);
+                write_record(f, bytes, n);
+            }
+        }
+        fclose(f);
+        UdpInput *in = udp_input_open(0, NULL, RECORD_FILE, err, sizeof err);
+        CHECK(in != NULL);
+        if (!in) return;
+        udp_input_set_format(in, v ? UDP_FORMAT_VBDR : UDP_FORMAT_RDDC);
+        CHECK(!udp_input_set_dump(in, RECORD_FILE, err, sizeof err) && err[0]);
+        const char *session = udp_input_set_dump(in, root, err, sizeof err);
+        CHECK(session && strlen(session) < sizeof dir[v]);
+        if (!session || strlen(session) >= sizeof dir[v]) { udp_input_close(in); return; }
+        strcpy(dir[v], session);
+        PriData pri = {0};
+        CHECK(udp_input_next(in, &pri, 0) == 1 && pri.pulseNumber == (v ? 200u : 100u));
+        if (v) CHECK(udp_input_next(in, &pri, 0) == 1 && pri.pulseNumber == 201);
+        CHECK(udp_input_next(in, &pri, 0) == -1);
+        udp_input_close(in);
+        pri_data_free(&pri);
+        remove(RECORD_FILE);
+    }
+    CHECK(strcmp(dir[0], dir[1]) != 0);
+    for (int v = 0; v <= 1; ++v) {
+        const char *text = read_dump(dir[v], "unknown_0000000001.txt");
+        CHECK(strstr(text, "ERROR: truncated header") && strstr(text, "00000000  41 42 43"));
+    }
+    CHECK(strstr(read_dump(dir[0], "unknown_0000000002.txt"), "ERROR: magic=0x00000000"));
+    const char *text = read_dump(dir[0], "rddc_pri_0000000100.txt");
+    CHECK(strstr(text, "ERROR: payload bytes=7") && strstr(text, "status=duplicate"));
+    CHECK(strstr(text, "status=late") && strstr(text, "sequence=6 protocol=RDDC bytes=72 status=complete"));
+    CHECK(strstr(text, "pulseNumber=100") && strstr(text, "[0] I=-32768 Q=32767"));
+    CHECK(strstr(text, "00000040  00 80 FF 7F"));
+    for (int i = 1; i <= 2; ++i) {
+        text = read_dump(dir[0], i == 1 ? "rddc_pri_0000000101.txt" : "rddc_pri_0000000102.txt");
+        CHECK(strstr(text, "received=1 expected=2 missing indices (zero-based): 1"));
+    }
+    CHECK(strstr(read_dump(dir[0], "rddc_pri_0000000103.txt"), "gap or overlap"));
+    CHECK(strstr(read_dump(dir[0], "rddc_pri_0000000104.txt"), "missing indices (zero-based): 0"));
+    for (int m = 0; m <= 1; ++m) {
+        text = read_dump(dir[1], m ? "vbdr_pri_0000000201.txt" : "vbdr_pri_0000000200.txt");
+        CHECK(strstr(text, "ERROR: marker=0x0000 expected=0x5555") && strstr(text, "status=complete"));
+        CHECK(strstr(text, "status=inconsistent header") && strstr(text, "subchannel=1 (IF)"));
+        CHECK(strstr(text, "[0] IF=-32768") && strstr(text, "[0] I=-32768 Q=32767"));
+        CHECK(strstr(text, m ? "00002300  " : "00001E90  "));  /* last IQ bytes */
+    }
+    for (int v = 0; v <= 1; ++v) CHECK(rmdir(dir[v]) == 0);
+    rmdir(root);
+    rmdir("udp text test");
+}
+
 int main(void)
 {
     UdpStats netStats;
@@ -874,6 +993,7 @@ int main(void)
     if (port > 0) test_vbdr_network(port);
     test_vbdr();
     test_vbdr_prt();
+    test_text_capture();
 
 #ifdef _WIN32
     WSACleanup();

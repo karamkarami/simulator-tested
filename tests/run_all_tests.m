@@ -37,6 +37,7 @@ for pulse = {'short', 'long'}
 end
 
 tests(end+1, :) = {'UDP streaming of the DDC output', @test_udp_stream};
+tests(end+1, :) = {'RDDC and VBDR UDP datagrams saved per PRI', @test_udp_dump};
 tests(end+1, :) = {'TVR VBDR stream', @test_vbdr};
 tests(end+1, :) = {'TVR spectrum timing (MATLAB and C)', @test_tvr_generation};
 tests(end+1, :) = {'RDDC and TVR board commands over TCP', @test_board};

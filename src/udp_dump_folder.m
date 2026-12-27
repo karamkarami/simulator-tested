@@ -1,0 +1,21 @@
+function folder = udp_dump_folder(cfg)
+%UDP_DUMP_FOLDER  Shared settings for UDP reception and C configuration export.
+%   Empty means disabled, including configurations saved before this option.
+folder = '';
+if ~isfield(cfg, 'udp') || ~isfield(cfg.udp, 'dump'), return; end
+d = cfg.udp.dump;
+if ~isstruct(d) || ~isscalar(d) || ~isfield(d, 'enable') || ...
+        ~(islogical(d.enable) || isnumeric(d.enable)) || ~isscalar(d.enable) || ...
+        ~isreal(d.enable) || ~(d.enable == 0 || d.enable == 1)
+    error('cfg.udp.dump.enable must be true or false.');
+end
+if ~d.enable, return; end
+if isfield(d, 'folder')
+    folder = d.folder;
+    if isstring(folder) && isscalar(folder), folder = char(folder); end
+end
+if ~ischar(folder) || ~isrow(folder) || isempty(strtrim(folder)) || ...
+        any(folder < 32 | folder == 127) || numel(unicode2native(folder, 'UTF-8')) > 1023
+    error('cfg.udp.dump.folder must be a nonblank path without control characters (max 1023 UTF-8 bytes).');
+end
+end

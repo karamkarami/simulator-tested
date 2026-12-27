@@ -1468,6 +1468,60 @@ datagrams.
 `cfg.udp.format = 'vbdr'` sends the stream of the VBDR board instead (see
 "VBDR stream and board control" below).
 
+### Inspect received UDP data by PRI
+
+For a short diagnostic run, change these two settings in `radar_config.m`.
+Capture defaults to off and works independently of the sender switch
+`cfg.udp.enable`.
+
+```matlab
+cfg.udp.dump.enable = true;
+cfg.udp.dump.folder = fullfile(cfg.io.outFolder, 'udp_pri');
+```
+
+* **CLion on Linux or Windows** — Run `radar_export_config` in the
+  receiver project after changing either setting, then restart
+  `radar_receiver` with that configuration. Alternatively, run
+  `export_receiver_config(radar_config())` from MATLAB to update both
+  projects. The receiver prints the session directory at startup.
+  These settings also apply to `--replay`.
+* **MATLAB or Octave** — Open a receiver and read one PRI per call.
+  Use `rx.dump.folder` to see the session directory. The two-argument
+  `udp_receiver_open` also reads the settings from `radar_config.m`.
+
+```matlab
+addpath('src')
+cfg = radar_config();
+port = cfg.udp.port;
+if strcmpi(cfg.udp.format, 'vbdr'), port = cfg.udp.vbdr.port; end
+rx = udp_receiver_open(port, 2, cfg);
+[hdr, I, Q, spectrum] = udp_receive_pulse(rx, cfg.udp.format);
+```
+
+Each receiver creates a fresh session such as `output/udp_pri/capture_0001/`.
+The filename uses the RDDC pulse number (`rddc_pri_0000000042.txt`) or
+VBDR frame number (`vbdr_pri_0000000042.txt`). Both VBDR subchannels
+share the file. Repeated identifiers append to the same file within a
+session. A short packet with no readable identifier or an invalid RDDC magic
+goes to `unknown_<sequence>.txt`. The first four VBDR bytes give a candidate
+frame number even if validation fails.
+
+Search for `status=`, `ERROR:` and `incomplete`. Each datagram has its
+arrival sequence, byte count, readable header, up to eight signed IQ or IF
+samples and all original bytes in hexadecimal. The left column of the hex
+rows is the byte offset from the start of **that datagram**. Header field
+offsets are decimal. A missing-packet summary lists zero-based packet
+indices when an unfinished PRI is abandoned. For example, VBDR index 0
+means IQ and 1 means IF.
+
+This captures the UDP payload delivered to the application, including
+the RDDC or VBDR header and rejected packets. Ethernet, IP and UDP headers,
+TCP commands and packets lost before the socket read are outside its scope.
+Text output can exceed **1 GB/s** for 48-channel RDDC. A slow disk can cause
+live packet loss. Turn capture off after debugging and re-export the C
+configuration. To inspect an existing binary capture offline, enable text
+capture and run the receiver with `--replay FILE`.
+
 ## VBDR stream and board control
 
 The receiver PC can also be connected to a **VBDR board** that sends the DDC

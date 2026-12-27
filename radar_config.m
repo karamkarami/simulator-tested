@@ -304,6 +304,13 @@ cfg.udp.port         = 50000;        % RDDC data port
 cfg.udp.payloadBytes = 1400;         % 'rddc': DDC data bytes per datagram (int16 I/Q; + 64-byte header fits a 1500-byte
                                      % Ethernet MTU; use up to 65400 with jumbo frames / localhost)
 
+% Receiver diagnostics for both RDDC and VBDR, independent of the sender switch cfg.udp.enable.
+% Save the UDP datagrams as readable text per PRI, including malformed packets.
+% Use for short captures only. Text files grow quickly and disk I/O can cause packet loss.
+% For the C receiver, export the receiver configuration again after changing either setting.
+cfg.udp.dump.enable = false;
+cfg.udp.dump.folder = fullfile(cfg.io.outFolder, 'udp_pri');
+
 %% Board control
 % RDDC and TVR (VBDR) use a persistent TCP connection. The PPI is the client. The board,
 % radar_live_sim, radar_stream_send, run_radar_sim or replay_ddc_udp is the server.

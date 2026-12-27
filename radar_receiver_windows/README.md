@@ -426,6 +426,20 @@ closed and the processing times are printed.
 
 ## Input: UDP packets
 
+**Per-PRI text capture** is off by default. In `../radar_config.m` set
+`cfg.udp.dump.enable = true` and choose `cfg.udp.dump.folder` (default
+`output/udp_pri` under the simulator root). Run `radar_export_config` again,
+then restart `radar_receiver`. The startup message gives the new session
+directory. Live UDP and `--replay` both produce one text file per RDDC pulse
+or VBDR frame, including rejected datagrams, raw bytes and missing packet
+indices. See [file layout and examples](../README.md#inspect-received-udp-data-by-pri).
+
+The writer runs on a separate thread. If its 32 MiB queue fills, input
+waits for the writer and the receiver prints a warning. A full disk or
+other write error stops text capture and leaves reception running.
+Use brief captures or replay an existing `--record` file offline, since
+text at full RDDC rate can exceed 1 GB/s. Re-export and restart to disable.
+
 Each RDDC datagram is a 64-byte little-endian header followed by int16 (I, Q)
 pairs, channel after channel (see "Raw data and UDP format" in
 `../README.md`). The receiver reassembles every PRI from its packets in any

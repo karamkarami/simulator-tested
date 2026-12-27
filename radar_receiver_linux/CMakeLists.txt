@@ -71,6 +71,8 @@ add_library(radar_core STATIC
     src/tracker_tomht.c
     src/processor.c
     src/udp_input.c
+    src/udp_dump.c
+    src/udp_dump_format.c
     src/board_link.c
     src/serial_out.c
     src/platform.c

@@ -59,6 +59,7 @@
 
 #include "radar_rx.h"
 #include "vbdr.h"
+#include "udp_dump.h"
 
 #ifdef _WIN32
 typedef SOCKET sock_t;
@@ -70,10 +71,7 @@ typedef int sock_t;
 #  define close_socket close
 #endif
 
-#define RDDC_MAGIC      0x52444443u
-#define HEADER_BYTES    64
 #define MAX_DATAGRAM    65536                  /* receive buffer per datagram          */
-#define MAX_PRI_BYTES   ((uint64_t)256 << 20)  /* sanity limit of the samples of a PRI */
 #define RCVBUF_BYTES    (32 << 20)             /* wanted socket receive buffer         */
 #define FILE_BUF_BYTES  (1 << 20)              /* stdio buffer of record/replay files  */
 /* After this many consecutive datagrams of older pulses the sender is assumed
@@ -95,11 +93,14 @@ typedef struct {
     uint16_t nSpectrum, prfNumber, prevPrt_us, codeIndex, rfIndex;   /* TVR only */
 } PacketHeader;
 
+typedef struct { uint32_t first, end; } SampleRange;   /* exclusive end, complex samples */
+
 struct UdpInput {
     sock_t       sock;           /* BAD_SOCKET in replay mode                       */
     FILE        *record;         /* may be NULL                                     */
     FILE        *replay;         /* NULL in network mode                            */
     UdpStats     stats;
+    UdpDump     *dump;           /* optional per-PRI text writer                    */
 #ifdef _WIN32
     int          wsaStarted;
 #endif
@@ -111,6 +112,8 @@ struct UdpInput {
     uint32_t     nReceived;      /* distinct packets received                       */
     uint64_t     bytesReceived;  /* payload bytes of the distinct packets           */
     uint64_t     priBytes;       /* expected payload bytes, including IF for TVR    */
+    SampleRange *ranges;         /* RDDC sample coverage by packet index            */
+    unsigned     rangeCap;
     int          olderRun;       /* consecutive datagrams of older pulse numbers    */
     int16_t     *buf;            /* assembly buffer                                 */
     size_t       bufCap;         /* allocated int16 values in buf                   */
@@ -199,16 +202,16 @@ static void parse_header(const uint8_t *d, PacketHeader *h)
 static int parse_valid(const uint8_t *d, size_t len, PacketHeader *h)
 {
     uint64_t payload, priBytes;
-    if (len < HEADER_BYTES)
+    if (len < RDDC_HEADER_BYTES)
         return 0;
     parse_header(d, h);
-    payload = len - HEADER_BYTES;
-    if (h->magic != RDDC_MAGIC || payload % 4 != 0)
+    payload = len - RDDC_HEADER_BYTES;
+    if (h->magic != RDDC_MAGIC || !payload || payload % 4 != 0)
         return 0;
     if (h->pktCount == 0 || h->pktIdx >= h->pktCount || h->nCh == 0 || h->nSamples == 0)
         return 0;
     priBytes = (uint64_t)h->nSamples * h->nCh * 4;
-    if (priBytes > MAX_PRI_BYTES)
+    if (priBytes > RDDC_MAX_PRI_BYTES)
         return 0;
     return (uint64_t)h->first * 4 + payload <= priBytes;
 }
@@ -237,6 +240,9 @@ static int parse_vbdr(const uint8_t *d, size_t len, PacketHeader *h)
 
 static int same_layout(const PacketHeader *a, const PacketHeader *b)
 {
+    if (!a->nSpectrum && (a->scan != b->scan || a->az != b->az || a->stagger != b->stagger ||
+        a->time != b->time || a->fs != b->fs || a->t0 != b->t0 || memcmp(a->idx, b->idx, sizeof a->idx)))
+        return 0;                                     /* conflicting RDDC header */
     if (a->nSpectrum && (a->prfNumber != b->prfNumber || a->az != b->az ||
         a->prevPrt_us != b->prevPrt_us || a->codeIndex != b->codeIndex || a->rfIndex != b->rfIndex))
         return 0;                                     /* conflicting TVR system parameters */
@@ -251,6 +257,15 @@ static int start_pri(UdpInput *in, const PacketHeader *h)
     in->hdr = *h;
     in->havePulse = 1;
     in->active = 0;
+    if (!h->nSpectrum && h->pktCount > in->rangeCap) {
+        SampleRange *p = realloc(in->ranges, h->pktCount * sizeof *p);
+        if (!p) {
+            in->stats.prisIncomplete++;
+            return 0;
+        }
+        in->ranges = p;
+        in->rangeCap = h->pktCount;
+    }
     if (need > in->bufCap) {
         int16_t *p = (int16_t *)realloc(in->buf, need * sizeof *p);
         if (!p) {
@@ -268,31 +283,39 @@ static int start_pri(UdpInput *in, const PacketHeader *h)
     return 1;
 }
 
-/* Decides from the pulse number what to do with a valid packet. Returns 1
- * when it belongs to the PRI being received (possibly just started). */
-static int accept_pulse(UdpInput *in, const PacketHeader *h)
+static void report_incomplete(UdpInput *in)
+{
+    if (in->dump)
+        udp_dump_incomplete(in->dump, in->format, in->hdr.pulse, in->nReceived, in->hdr.pktCount, in->got);
+}
+
+/* NULL accepts the packet for assembly. Otherwise return its disposition
+ * for the diagnostic record, without losing the raw datagram. */
+static const char *check_pulse(UdpInput *in, const PacketHeader *h)
 {
     int32_t age = in->havePulse ? (int32_t)(h->pulse - in->hdr.pulse) : 1;
 
     if (age < 0 && ++in->olderRun <= RESYNC_AFTER) {
-        in->stats.foreign++;              /* late packet of an older PRI */
-        return 0;
+        in->stats.foreign++;
+        return "late";
     }
     if (age == 0) {
         in->olderRun = 0;
         if (!in->active)
-            return 0;                     /* late duplicate of a delivered PRI */
+            return "duplicate (already delivered or discarded)";
         if (!same_layout(&in->hdr, h)) {
             in->stats.foreign++;
-            return 0;
+            return "inconsistent header";
         }
-        return 1;
+        return in->got[h->pktIdx] ? "duplicate" : NULL;
     }
     /* newer pulse, or a long run of older ones (the sender was restarted) */
     in->olderRun = 0;
-    if (in->active)
+    if (in->active) {
+        report_incomplete(in);
         in->stats.prisIncomplete++;
-    return start_pri(in, h);
+    }
+    return start_pri(in, h) ? NULL : "rejected (out of memory)";
 }
 
 /* Fills 'pri' with the completed PRI and swaps the sample buffers. */
@@ -331,22 +354,45 @@ static void deliver(UdpInput *in, PriData *pri)
     in->stats.prisComplete++;
 }
 
+static int by_first_sample(const void *a, const void *b)
+{
+    uint32_t x = ((const SampleRange *)a)->first, y = ((const SampleRange *)b)->first;
+    return (x > y) - (x < y);
+}
+
+/* Equal byte totals can conceal a gap and an overlap of the same size.
+ * The sender normally numbers packets in sample order regardless of their
+ * arrival order. Only sort if the numbering itself is out of order. */
+static int covers_pri(SampleRange *ranges, unsigned count)
+{
+    for (unsigned i = 1; i < count; ++i) {
+        if (ranges[i].first < ranges[i - 1].first) {
+            qsort(ranges, count, sizeof *ranges, by_first_sample);
+            break;
+        }
+    }
+    if (ranges[0].first != 0) return 0;
+    for (unsigned i = 1; i < count; ++i)
+        if (ranges[i].first != ranges[i - 1].end) return 0;
+    return 1;   /* caller checked total size and bounds */
+}
+
 /* Stores the payload of a packet of the current PRI. Returns 1 when the PRI
  * is complete and has been delivered in 'pri'. */
 static int add_packet(UdpInput *in, const PacketHeader *h, size_t len, PriData *pri)
 {
     const int tvr = in->format == UDP_FORMAT_VBDR;
-    size_t payload = len - (tvr ? VBDR_HEADER_BYTES : HEADER_BYTES);
+    size_t payload = len - (tvr ? VBDR_HEADER_BYTES : RDDC_HEADER_BYTES);
 
-    if (in->got[h->pktIdx])
-        return 0;                                  /* duplicate packet */
     in->got[h->pktIdx] = 1;
     int16_t *out = in->buf + 2 * (size_t)h->first;
     if (tvr) {
         const uint8_t *p = in->dgram + VBDR_HEADER_BYTES;
         for (size_t k = 0; k < payload / 2; k++) out[k] = (int16_t)vbdr_get16(p + 2 * k);
     } else {
-        memcpy(out, in->dgram + HEADER_BYTES, payload);
+        in->ranges[h->pktIdx].first = h->first;
+        in->ranges[h->pktIdx].end = h->first + (uint32_t)(payload / 4);
+        memcpy(out, in->dgram + RDDC_HEADER_BYTES, payload);
     }
     in->nReceived++;
     in->bytesReceived += payload;
@@ -354,7 +400,7 @@ static int add_packet(UdpInput *in, const PacketHeader *h, size_t len, PriData *
         return 0;
 
     in->active = 0;
-    if (in->bytesReceived != in->priBytes) {       /* packets overlap or leave gaps */
+    if (in->bytesReceived != in->priBytes || (!tvr && !covers_pri(in->ranges, in->nReceived))) {
         in->stats.prisIncomplete++;
         return 0;
     }
@@ -388,13 +434,20 @@ static int handle_datagram(UdpInput *in, size_t len, PriData *pri)
     record_datagram(in, len);
     const int valid = in->format == UDP_FORMAT_VBDR ? parse_vbdr(in->dgram, len, &h)
                                                      : parse_valid(in->dgram, len, &h);
+    int delivered = 0;
+    const char *status = "rejected";
     if (!valid) {
         in->stats.foreign++;
-        return 0;
+    } else {
+        status = check_pulse(in, &h);
+        if (!status) {
+            delivered = add_packet(in, &h, len, pri);
+            status = delivered ? "complete" : in->active ? "accepted" : "incomplete (gap or overlap in sample ranges)";
+        }
     }
-    if (!accept_pulse(in, &h))
-        return 0;
-    return add_packet(in, &h, len, pri);
+    if (in->dump)
+        udp_dump_packet(in->dump, in->format, in->dgram, len, in->stats.datagrams, status);
+    return delivered;
 }
 
 /* ------------------------------------------------------------------------ */
@@ -595,6 +648,7 @@ static int next_from_replay(UdpInput *in, PriData *pri)
         long n = read_replay(in);
         if (n < 0) {
             if (in->active) {   /* the last PRI never completed */
+                report_incomplete(in);
                 in->stats.prisIncomplete++;
                 in->active = 0;
             }
@@ -688,6 +742,9 @@ void udp_input_close(UdpInput *in)
         fclose(in->record);
     if (in->replay)
         fclose(in->replay);
+    if (in->active) report_incomplete(in);
+    udp_dump_close(in->dump);
+    free(in->ranges);
     free(in->buf);
     free(in);
 }
@@ -695,6 +752,15 @@ void udp_input_close(UdpInput *in)
 void udp_input_set_format(UdpInput *in, int format)
 {
     if (in) in->format = format == UDP_FORMAT_VBDR ? UDP_FORMAT_VBDR : UDP_FORMAT_RDDC;
+}
+
+const char *udp_input_set_dump(UdpInput *in, const char *folder, char *err, size_t errLen)
+{
+    if (!in || in->dump || in->stats.datagrams) {
+        set_err(err, errLen, "capture must be enabled once, before reading UDP");
+        return NULL;
+    }
+    return udp_dump_open(&in->dump, folder, err, err ? errLen : 0);
 }
 
 void pri_data_free(PriData *pri)

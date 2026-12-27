@@ -335,10 +335,27 @@ int main(int argc, char **argv)
         CHECK(values[0] == 1 && values[1] == 0 && values[2] == 0 && values[3] == 20 && values[5] == 0);
     }
 
+    /* A mode change re-exports radar_config.m and loads the binary receiver configuration.
+     * Preserve spaces and UTF-8 bytes in the dump folder for both UDP formats. */
+    {
+        const char *args[] = { "cfg.udp.dump.enable=true; cfg.udp.dump.folder='PRI logs/\xD9\xBE';" };
+        BoardInfo capture;
+        CHECK(board_info_load(mPath, args, 1, &capture, err, sizeof err) == 0);
+        for (int tvr = 0; tvr <= 1; tvr++) {
+            RadarConfig cfg = {0};
+            capture.tvr = tvr;
+            CHECK(board_build_config(&capture, 1, &m1->defaults, &cfg, err, sizeof err) == 0);
+            CHECK(cfg.udpFormat == (tvr ? UDP_FORMAT_VBDR : UDP_FORMAT_RDDC));
+            CHECK(!strcmp(cfg.udpDumpFolder, "PRI logs/\xD9\xBE"));
+            radar_config_free(&cfg);
+        }
+    }
+
     /* 4) the control thread */
     RadarConfig cfg0;
     memset(&cfg0, 0, sizeof cfg0);
     CHECK(board_build_config(&bi, 0, &m0->defaults, &cfg0, err, sizeof err) == 0);
+    CHECK(cfg0.udpDumpFolder[0] == '\0');              /* off by default, no folder record */
     ModeSettings cur;
     board_settings_of_config(&bi, &cfg0, &cur);
     CHECK(cur.code == 1 && cur.f1_MHz == 170 && cur.f2_MHz == 170 && fabs(cur.rpm - 6) < 1e-9);

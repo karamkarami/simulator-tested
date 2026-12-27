@@ -64,6 +64,28 @@ static int get_int(RecordSet *rs, const char *name)
     return (int)lround(get_scalar(rs, name));
 }
 
+/* Optional UTF-8 path stored as one real row of byte values. Absent means off. */
+static void get_udp_dump_folder(RecordSet *rs, RadarConfig *cfg)
+{
+    const Record *r = find_optional(rs, "udpDumpFolder");
+    if (!r) return;
+    if (r->isComplex || r->rows != 1 || !r->cols || r->cols >= sizeof cfg->udpDumpFolder) {
+        set_error(rs, "invalid udpDumpFolder size or type in the configuration");
+        return;
+    }
+    for (uint32_t i = 0; i < r->cols; i++) {
+        const double b = r->data[i];
+        if (!(b >= 32 && b <= 255 && b != 127 && b == floor(b))) {
+            set_error(rs, "invalid byte in udpDumpFolder at offset %u", i);
+            return;
+        }
+        cfg->udpDumpFolder[i] = (char)(unsigned char)b;
+    }
+    cfg->udpDumpFolder[r->cols] = '\0';
+    if (strspn(cfg->udpDumpFolder, " ") == r->cols)
+        set_error(rs, "blank udpDumpFolder in the configuration");
+}
+
 /* Real vector of n values (n = 0: any length, returned in *nOut). */
 static double *get_doubles(RecordSet *rs, const char *name, int n, int *nOut)
 {
@@ -597,6 +619,7 @@ int radar_config_load(const char *path, RadarConfig *cfg, char *err, size_t errL
             if (r && r->rows * r->cols >= 1) cfg->staggerSet = (int)lround(r->data[0]);
             r = find_optional(&rs, "udpFormat");           /* the DDC stream (optional: 'rddc') */
             if (r && r->rows * r->cols >= 1) cfg->udpFormat = (int)lround(r->data[0]);
+            get_udp_dump_folder(&rs, cfg);
             r = find_optional(&rs, "priSequence_s");       /* the PRIs of the stagger (optional) */
             if (r && r->rows * r->cols >= 1) {
                 cfg->priSequence_s = malloc(sizeof(double) * (size_t)(r->rows * r->cols));

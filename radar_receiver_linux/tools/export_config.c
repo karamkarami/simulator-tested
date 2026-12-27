@@ -1368,6 +1368,23 @@ static int udp_format(void)
     return 0;
 }
 
+/* As in udp_dump_folder.m. Older configurations have no dump settings. */
+static const char *udp_dump_folder(void)
+{
+    if (!has("udp.dump")) return NULL;
+    const double enable = num("udp.dump.enable");
+    if (enable == 0) return NULL;
+    if (enable != 1) fail("cfg.udp.dump.enable must be true or false.");
+    const char *folder = str("udp.dump.folder");
+    const size_t n = strlen(folder);
+    if (strspn(folder, " ") == n || n > 1023)  /* leave room for NUL in RadarConfig.udpDumpFolder */
+        fail("cfg.udp.dump.folder must be a nonblank path of at most 1023 UTF-8 bytes.");
+    for (size_t i = 0; i < n; i++)
+        if ((unsigned char)folder[i] < 32 || folder[i] == 127)
+            fail("cfg.udp.dump.folder must not contain control characters.");
+    return folder;
+}
+
 /* Same timing and register checks as vbdr_setup.m. TVR carries one complex
  * channel, with a separate real IF signal that never enters the DBF. */
 static void board_check(int isVbdr, int mode, const Wave *wv, int nDdc, double t0,
@@ -1412,6 +1429,7 @@ static void board_check(int isVbdr, int mode, const Wave *wv, int nDdc, double t
 
 static void export_config(void)
 {
+    const char *dumpFolder = udp_dump_folder();
     const char *names[2] = { "short", "long" };
     char p[96], q[96];
     const double c = num("const.c");
@@ -2342,6 +2360,10 @@ static void export_config(void)
     }
     rec_vec("priSequence_s", pri, nStagger, 0);           /* the PRIs of the stagger (fixed PRF: one) */
     rec_scalar("udpFormat", udpFormat);                  /* the DDC stream: 0 'rddc', 1 'vbdr' */
+    if (dumpFolder) {                                    /* UTF-8 bytes, one double per byte */
+        Rec *r = add_rec("udpDumpFolder", 1, (int)strlen(dumpFolder), 0);
+        for (int i = 0; i < r->cols; i++) r->re[i] = (unsigned char)dumpFolder[i];
+    }
 
     /* scan-to-scan PRF: the slow-time settings above are those of PRF 1; one set per PRF (prefix
      * s2s<j>_), selected by the receiver with the stagger index of the PRI header */
