@@ -64,10 +64,21 @@ static int get_int(RecordSet *rs, const char *name)
     return (int)lround(get_scalar(rs, name));
 }
 
-/* Optional UTF-8 path stored as one real row of byte values. Absent means off. */
-static void get_udp_dump_folder(RecordSet *rs, RadarConfig *cfg)
+/* Older files have no limit. The optional folder is a row of UTF-8 bytes. */
+static void get_udp_dump(RecordSet *rs, RadarConfig *cfg)
 {
-    const Record *r = find_optional(rs, "udpDumpFolder");
+    const Record *r = find_optional(rs, "udpDumpMaxPris");
+    cfg->udpDumpMaxPris = -1;
+    if (r) {
+        if (r->isComplex || r->rows != 1 || r->cols != 1 ||
+            !(r->data[0] >= -1 && r->data[0] <= INT32_MAX && r->data[0] == floor(r->data[0]))) {
+            set_error(rs, "udpDumpMaxPris must be one integer from -1 to 2147483647");
+            return;
+        }
+        cfg->udpDumpMaxPris = (int)r->data[0];
+        if (cfg->udpDumpMaxPris == 0) return;
+    }
+    r = find_optional(rs, "udpDumpFolder");
     if (!r) return;
     if (r->isComplex || r->rows != 1 || !r->cols || r->cols >= sizeof cfg->udpDumpFolder) {
         set_error(rs, "invalid udpDumpFolder size or type in the configuration");
@@ -619,7 +630,7 @@ int radar_config_load(const char *path, RadarConfig *cfg, char *err, size_t errL
             if (r && r->rows * r->cols >= 1) cfg->staggerSet = (int)lround(r->data[0]);
             r = find_optional(&rs, "udpFormat");           /* the DDC stream (optional: 'rddc') */
             if (r && r->rows * r->cols >= 1) cfg->udpFormat = (int)lround(r->data[0]);
-            get_udp_dump_folder(&rs, cfg);
+            get_udp_dump(&rs, cfg);
             r = find_optional(&rs, "priSequence_s");       /* the PRIs of the stagger (optional) */
             if (r && r->rows * r->cols >= 1) {
                 cfg->priSequence_s = malloc(sizeof(double) * (size_t)(r->rows * r->cols));

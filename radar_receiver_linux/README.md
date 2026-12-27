@@ -425,7 +425,10 @@ closed and the processing times are printed.
 
 **Per-PRI text capture** is off by default. In `../radar_config.m` set
 `cfg.udp.dump.enable = true` and choose `cfg.udp.dump.folder` (default
-`output/udp_pri` under the simulator root). Run `radar_export_config` again,
+`output/udp_pri` under the simulator root). Set `cfg.udp.dump.maxPris = 10`
+to save only the first 10 PRIs per session. Use `-1` for continuous capture
+(the default) or `0` to suppress text output. Processing and binary
+`--record` continue after the text limit. Run `radar_export_config` again,
 then restart `radar_receiver`. The startup message gives the new session
 directory. Live UDP and `--replay` both produce one text file per RDDC pulse
 or VBDR frame, including rejected datagrams and missing packet indices.
@@ -1255,7 +1258,7 @@ scenario at 30 deg (11.9 km, -234 m/s) from both fidelities over VBDR.
 | `core_1ch` | the same core test with `config/radar_config_1ch.bin` (the default radar with one receive element, no DBF): four-step FFT and direct matched filter give the same plot |
 | `cfar` (`tests/test_cfar.c`) | the CFAR detectors of `cfar.c` (CA, GO, SO, OS) against the statistic computed directly from the training cells combined with the direct local peak test: every decision and noise estimate, for every detector with the 2-D, 1-D range and 1-D Doppler windows and tested range intervals in the middle, at both range edges (also when the whole interval lies within the cells of the shifted windows) and over all cells, with the beams of the configuration and with one beam split into range chunks over 4 threads; the noise floor median equals that of a sorted copy (400 maps: odd and even sizes, ties, zeros, a structured half; with and without a bracket from the previous median); the pruning of tens of thousands of CFAR detections (a strong target with sidelobes, 3000 strong cells) gives exactly the cells of the direct pairwise rules; the peak interpolation: a Gaussian peak gives its exact fractional Doppler bin and beam, the Doppler bin wraps at the edge of the axis, the lowest beam keeps its centre, nothing changes with the options off |
 | `cfar_1ch` | the same CFAR test with `config/radar_config_1ch.bin` |
-| `udp_input` | reassembly with shuffled, duplicate, missing and foreign datagrams; timeouts; record and replay; fuzzing; TVR packet lengths, marker, IQ and IF data, previous PRT, missing frames, wrong modes, frame counter rollover and azimuth wrap |
+| `udp_input` | reassembly with shuffled, duplicate, missing and foreign datagrams; timeouts; record and replay; fuzzing; TVR packet lengths, marker, IQ and IF data, previous PRT, missing frames, wrong modes, frame counter rollover and azimuth wrap. Per-PRI text limits with continued reception for both protocols |
 | `board` (`tests/test_board.c`) | TCP exchanges with simulated RDDC and TVR boards, including split and consecutive requests, optional separators, invalid commands and reconnection. Startup readback, register changes, mode switches, settings import and export, reset and timeouts. |
 | `live_sim_fast`, `live_sim_vbdr`, `live_sim_vbdr_single` | `radar_live_sim`: 300 PRIs with one element and the fidelity `fast`; 20 PRIs per TVR mode (dual in full simulation, single in fast simulation) |
 | `ddc_files` (`tests/test_ddc_files.c`) | MAT-file reader with files written as MATLAB writes them (data in smaller storage types, small elements, skipped char field, compressed `-v7`: with zlib, or stored blocks for the built-in inflate without zlib; with zlib the built-in inflate is checked against zlib's dynamic and fixed Huffman blocks); folder listing; the datagrams of a DDC file are accepted by `udp_input.c` and give back the same PRI; corrupted, truncated, `-v7.3` and big-endian files are refused |

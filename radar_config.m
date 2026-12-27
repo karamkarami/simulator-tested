@@ -308,9 +308,10 @@ cfg.udp.payloadBytes = 1400;         % 'rddc': DDC data bytes per datagram (int1
 % Save one text file per PRI, including malformed packets. Each DDC data section
 % lists signed int16 payload values in wire order, one per line (I, Q, I, Q, ... or IF).
 % Use for short captures only. Text files grow quickly and disk I/O can cause packet loss.
-% For the C receiver, export the receiver configuration again after changing either setting.
-cfg.udp.dump.enable = false;
-cfg.udp.dump.folder = fullfile(cfg.io.outFolder, 'udp_pri');
+% For the C receiver, export the receiver configuration again after changing these settings.
+cfg.udp.dump.enable  = false;
+cfg.udp.dump.folder  = fullfile(cfg.io.outFolder, 'udp_pri');
+cfg.udp.dump.maxPris = -1;  % per capture: -1 unlimited, 0 no files or folder, 1 ... 2147483647 first N PRIs
 
 %% Board control
 % RDDC and TVR (VBDR) use a persistent TCP connection. The PPI is the client. The board,

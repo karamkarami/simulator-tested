@@ -1,7 +1,8 @@
-function folder = udp_dump_folder(cfg)
+function [folder, maxPris] = udp_dump_folder(cfg)
 %UDP_DUMP_FOLDER  Shared settings for UDP reception and C configuration export.
-%   Empty means disabled, including configurations saved before this option.
+%   An empty folder means disabled. A missing limit means unlimited (-1).
 folder = '';
+maxPris = -1;
 if ~isfield(cfg, 'udp') || ~isfield(cfg.udp, 'dump'), return; end
 d = cfg.udp.dump;
 if ~isstruct(d) || ~isscalar(d) || ~isfield(d, 'enable') || ...
@@ -10,6 +11,17 @@ if ~isstruct(d) || ~isscalar(d) || ~isfield(d, 'enable') || ...
     error('cfg.udp.dump.enable must be true or false.');
 end
 if ~d.enable, return; end
+if isfield(d, 'maxPris')
+    n = d.maxPris;
+    % The C configuration reader represents scalar false and true as 0 and 1.
+    if islogical(n) && isscalar(n), n = double(n); end
+    if ~isnumeric(n) || ~isscalar(n) || ~isreal(n) || ...
+            ~isfinite(n) || n < -1 || double(n) > 2147483647 || n ~= fix(n)
+        error('cfg.udp.dump.maxPris must be an integer from -1 to 2147483647.');
+    end
+    maxPris = double(n);
+    if maxPris == 0, return; end
+end
 if isfield(d, 'folder')
     folder = d.folder;
     if isstring(folder) && isscalar(folder), folder = char(folder); end

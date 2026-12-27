@@ -709,8 +709,9 @@ static int worker(void *arg)
         return 1;
     }
     udp_input_set_format(in, app->cfg.udpFormat);
-    if (app->cfg.udpDumpFolder[0]) {
-        const char *session = udp_input_set_dump(in, app->cfg.udpDumpFolder, err, sizeof err);
+    if (app->cfg.udpDumpFolder[0] && app->cfg.udpDumpMaxPris != 0) {
+        const char *session = udp_input_set_dump_limit(in, app->cfg.udpDumpFolder, app->cfg.udpDumpMaxPris,
+                                                       err, sizeof err);
         if (session) fprintf(stderr, "UDP text capture: %s\n", session);
         else fprintf(stderr, "UDP text capture disabled: %s\n", err);
     }

@@ -30,7 +30,7 @@ if nargin < 2 || isempty(fileName)
 else
     fileNames = {fileName};                         % explicit destination: write only that file
 end
-dumpFolder = udp_dump_folder(cfg);
+[dumpFolder, dumpMaxPris] = udp_dump_folder(cfg);
 sys = setup_radar(cfg);
 
 r = {};                                              % {name, value} pairs
@@ -160,6 +160,9 @@ r{end+1} = {'priSequence_s', reshape(sys.pri, 1, [])};   % the PRIs of the stagg
 r{end+1} = {'udpFormat', double(strcmp(sys.vbdr.format, 'vbdr'))};   % the DDC stream: 0 'rddc', 1 'vbdr'
 if ~isempty(dumpFolder)                              % optional UTF-8 byte row, absent when disabled
     r{end+1} = {'udpDumpFolder', double(unicode2native(dumpFolder, 'UTF-8'))};
+end
+if dumpMaxPris >= 0                                  % absent for unlimited or disabled captures
+    r{end+1} = {'udpDumpMaxPris', dumpMaxPris};
 end
 % Scan-to-scan PRF: the slow-time settings above are those of PRF 1; one set per PRF of the
 % scans (prefix s2s<j>_). The receiver selects set j with the stagger index of the PRI header

@@ -341,12 +341,26 @@ int main(int argc, char **argv)
         const char *args[] = { "cfg.udp.dump.enable=true; cfg.udp.dump.folder='PRI logs/\xD9\xBE';" };
         BoardInfo capture;
         CHECK(board_info_load(mPath, args, 1, &capture, err, sizeof err) == 0);
+        const int limits[] = {-1, 0, 1, INT32_MAX};
+        const int slot = capture.nSets++;
         for (int tvr = 0; tvr <= 1; tvr++) {
-            RadarConfig cfg = {0};
             capture.tvr = tvr;
-            CHECK(board_build_config(&capture, 1, &m1->defaults, &cfg, err, sizeof err) == 0);
-            CHECK(cfg.udpFormat == (tvr ? UDP_FORMAT_VBDR : UDP_FORMAT_RDDC));
-            CHECK(!strcmp(cfg.udpDumpFolder, "PRI logs/\xD9\xBE"));
+            for (size_t i = 0; i < sizeof limits / sizeof limits[0]; i++) {
+                RadarConfig cfg = {0};
+                snprintf(capture.sets[slot], sizeof capture.sets[slot], "cfg.udp.dump.maxPris=%d;", limits[i]);
+                CHECK(board_build_config(&capture, 1, &m1->defaults, &cfg, err, sizeof err) == 0);
+                CHECK(cfg.udpFormat == (tvr ? UDP_FORMAT_VBDR : UDP_FORMAT_RDDC));
+                CHECK(cfg.udpDumpMaxPris == limits[i]);
+                CHECK(!strcmp(cfg.udpDumpFolder, limits[i] ? "PRI logs/\xD9\xBE" : ""));
+                radar_config_free(&cfg);
+            }
+        }
+        const char *invalid[] = {"-2", "0.5", "2147483648", "NaN", "Inf", "[]", "[1 2]", "'1'"};
+        for (size_t i = 0; i < sizeof invalid / sizeof invalid[0]; i++) {
+            RadarConfig cfg = {0};
+            snprintf(capture.sets[slot], sizeof capture.sets[slot], "cfg.udp.dump.maxPris=%s;", invalid[i]);
+            CHECK(board_build_config(&capture, 1, &m1->defaults, &cfg, err, sizeof err) != 0);
+            CHECK(strstr(err, "cfg.udp.dump.maxPris") != NULL);
             radar_config_free(&cfg);
         }
     }
@@ -355,7 +369,7 @@ int main(int argc, char **argv)
     RadarConfig cfg0;
     memset(&cfg0, 0, sizeof cfg0);
     CHECK(board_build_config(&bi, 0, &m0->defaults, &cfg0, err, sizeof err) == 0);
-    CHECK(cfg0.udpDumpFolder[0] == '\0');              /* off by default, no folder record */
+    CHECK(cfg0.udpDumpFolder[0] == '\0' && cfg0.udpDumpMaxPris == -1);  /* no dump records */
     ModeSettings cur;
     board_settings_of_config(&bi, &cfg0, &cur);
     CHECK(cur.code == 1 && cur.f1_MHz == 170 && cur.f2_MHz == 170 && fabs(cur.rpm - 6) < 1e-9);

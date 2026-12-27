@@ -13,8 +13,10 @@
 #include <string.h>
 #ifdef _WIN32
 #  include <direct.h>
+#  include <io.h>
 #else
 #  include <sys/stat.h>
+#  include <unistd.h>
 #endif
 
 #define QUEUE_BYTES (32u << 20)
@@ -28,6 +30,7 @@ typedef struct Job {
     int format;
     uint32_t pulse;
     unsigned received;
+    DumpEvent event;
     /* Followed by len bytes of UDP data or the received-index bitmap. */
 } Job;
 
@@ -36,6 +39,9 @@ struct UdpDump {
     Job *head, *tail;
     size_t pending;
     int stop, warned;
+    int inactive;              /* producer only, avoids locking after the writer stops */
+    int remaining, unknownRemaining;   /* writer only, -1 for unlimited */
+    char finalName[64];
     Mutex lock;
     Cond changed;
 #ifdef _WIN32
@@ -59,6 +65,12 @@ static int make_dir(const char *path)
     return wide_path(path, wide) ? _wmkdir(wide) : -1;
 }
 
+static int file_exists(const char *path)
+{
+    wchar_t wide[PATH_BYTES];
+    return wide_path(path, wide) && _waccess(wide, 0) == 0;
+}
+
 static FILE *open_file(const char *path)
 {
     wchar_t wide[PATH_BYTES];
@@ -66,6 +78,7 @@ static FILE *open_file(const char *path)
 }
 #else
 static int make_dir(const char *path) { return mkdir(path, 0775); }
+static int file_exists(const char *path) { return access(path, F_OK) == 0; }
 static FILE *open_file(const char *path) { return fopen(path, "ab"); }
 #endif
 
@@ -107,12 +120,22 @@ static int make_session(char *path, const char *folder)
     return 0;
 }
 
-static int write_job(UdpDump *d, const Job *j, FILE **file, char *last)
+enum WriteResult { WRITE_FAILED, WRITE_OK, LIMIT_REACHED };
+
+/* Count a PRI on its first datagram, even if it is malformed. The session
+ * directory is the index of already seen IDs, including late arrivals. Only
+ * the writer touches these files, so the queue cannot race this check. */
+static enum WriteResult write_job(UdpDump *d, const Job *j, FILE **file, char *last)
 {
     const uint8_t *b = (const uint8_t *)(j + 1);
     const int vbdr = j->format == UDP_FORMAT_VBDR;
     char name[64];
-    if (j->status && (vbdr ? j->len < 4 : (j->len < 8 || vbdr_get32(b) != RDDC_MAGIC))) {
+    const int unknown = j->status && (vbdr ? j->len < 4 : (j->len < 8 || vbdr_get32(b) != RDDC_MAGIC));
+    if (unknown) {
+        /* Unknown datagrams must neither consume a PRI nor fill a disk
+         * indefinitely if the stream only contains unrecognizable data. */
+        if (!d->unknownRemaining) return WRITE_OK;
+        if (d->unknownRemaining > 0) --d->unknownRemaining;
         snprintf(name, sizeof name, "unknown_%010" PRIu64 ".txt", j->sequence);
     } else {
         const uint32_t id = j->status ? vbdr_get32(b + (vbdr ? 0 : 4)) : j->pulse;
@@ -120,10 +143,16 @@ static int write_job(UdpDump *d, const Job *j, FILE **file, char *last)
     }
     if (strcmp(name, last)) {
         char path[PATH_BYTES + 64];
-        if (*file) fclose(*file);  /* each record is flushed and checked below */
         snprintf(path, sizeof path, "%s/%s", d->session, name);
+        if (!unknown && d->remaining >= 0 && !file_exists(path)) {
+            /* A late or invalid packet for an unseen ID must not truncate
+             * the last selected PRI while it is still being assembled. */
+            if (!d->remaining) return j->event == DUMP_UNRELATED ? WRITE_OK : LIMIT_REACHED;
+            if (--d->remaining == 0) strcpy(d->finalName, name);
+        }
+        if (*file) fclose(*file);  /* each record is flushed and checked below */
         *file = open_file(path);
-        if (!*file) return 0;
+        if (!*file) return WRITE_FAILED;
         strcpy(last, name);
     }
     if (j->status) {
@@ -134,7 +163,9 @@ static int write_job(UdpDump *d, const Job *j, FILE **file, char *last)
         for (unsigned i = 0; i < j->len; ++i) if (!b[i]) fprintf(*file, " %u", i);
         fputs("\n\n", *file);
     }
-    return !ferror(*file) && !fflush(*file);
+    if (ferror(*file) || fflush(*file)) return WRITE_FAILED;
+    if (j->event == DUMP_PRI_END && !d->remaining && !strcmp(d->finalName, name)) return LIMIT_REACHED;
+    return WRITE_OK;
 }
 
 static void writer(UdpDump *d)
@@ -152,10 +183,13 @@ static void writer(UdpDump *d)
         cond_signal(&d->changed);
         mutex_unlock(&d->lock);
 
-        int ok = write_job(d, j, &file, last);
+        enum WriteResult result = write_job(d, j, &file, last);
         free(j);
-        if (!ok) {
-            fprintf(stderr, "UDP text capture stopped: cannot write to %s (%s)\n", d->session, strerror(errno));
+        if (result != WRITE_OK) {
+            if (result == WRITE_FAILED)
+                fprintf(stderr, "UDP text capture stopped: cannot write to %s (%s)\n", d->session, strerror(errno));
+            /* The reader can be ahead of the disk. Stop only the writer,
+             * release the reader and discard any jobs beyond the cutoff. */
             mutex_lock(&d->lock);
             d->stop = 1;
             cond_signal(&d->changed);
@@ -164,6 +198,12 @@ static void writer(UdpDump *d)
         }
     }
     if (file) fclose(file);
+    /* Once stop is set the producer never accesses the list again. */
+    while (d->head) {
+        Job *j = d->head;
+        d->head = j->next;
+        free(j);
+    }
 }
 
 #ifdef _WIN32
@@ -172,7 +212,7 @@ static DWORD WINAPI writer_main(LPVOID arg) { writer(arg); return 0; }
 static void *writer_main(void *arg) { writer(arg); return NULL; }
 #endif
 
-const char *udp_dump_open(UdpDump **out, const char *folder, char *err, size_t errLen)
+const char *udp_dump_open(UdpDump **out, const char *folder, int maxPris, char *err, size_t errLen)
 {
     UdpDump *d = calloc(1, sizeof *d);
     if (!d || !make_session(d->session, folder)) {
@@ -180,6 +220,7 @@ const char *udp_dump_open(UdpDump **out, const char *folder, char *err, size_t e
         free(d);
         return NULL;
     }
+    d->remaining = d->unknownRemaining = maxPris;
     mutex_init(&d->lock);
     cond_init(&d->changed);
 #ifdef _WIN32
@@ -199,10 +240,11 @@ const char *udp_dump_open(UdpDump **out, const char *folder, char *err, size_t e
     return d->session;
 }
 
-/* Bound memory even for a slow disk. Preserve the order and bytes of every
- * datagram read by the application, including when replay runs at full speed. */
+/* Keep captured datagrams in arrival order with a bounded queue, even
+ * when replay runs at full speed. */
 static void enqueue(UdpDump *d, const Job *item, const uint8_t *bytes)
 {
+    if (d->inactive) return;
     size_t size = sizeof *item + item->len;
     mutex_lock(&d->lock);
     while (!d->stop && d->pending + size > QUEUE_BYTES) {
@@ -227,20 +269,21 @@ static void enqueue(UdpDump *d, const Job *item, const uint8_t *bytes)
         }
         cond_signal(&d->changed);
     }
+    d->inactive = d->stop;
     mutex_unlock(&d->lock);
 }
 
 void udp_dump_packet(UdpDump *d, int format, const uint8_t *bytes, size_t len,
-                     uint64_t sequence, const char *status)
+                     uint64_t sequence, const char *status, DumpEvent event)
 {
-    Job j = {NULL, status, sequence, len, format, 0, 0};
+    Job j = {NULL, status, sequence, len, format, 0, 0, event};
     enqueue(d, &j, bytes);
 }
 
 void udp_dump_incomplete(UdpDump *d, int format, uint32_t pulse, unsigned received,
                          unsigned count, const uint8_t *got)
 {
-    Job j = {NULL, NULL, 0, count, format, pulse, received};
+    Job j = {NULL, NULL, 0, count, format, pulse, received, DUMP_PRI_END};
     enqueue(d, &j, got);
 }
 
@@ -257,11 +300,6 @@ void udp_dump_close(UdpDump *d)
 #else
     pthread_join(d->thread, NULL);
 #endif
-    while (d->head) {  /* any pending records after a disk error */
-        Job *j = d->head;
-        d->head = j->next;
-        free(j);
-    }
     mutex_destroy(&d->lock);
     cond_destroy(&d->changed);
     free(d);

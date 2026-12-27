@@ -5,8 +5,20 @@ classdef UdpPriDump < handle
         sequence = 0
     end
 
+    properties (Access = private)
+        remaining = -1
+        unknownRemaining = -1
+        newestPri = ''
+        stopped = false
+    end
+
     methods
-        function obj = UdpPriDump(root)
+        function obj = UdpPriDump(root, maxPris)
+            if nargin >= 2
+                if maxPris == 0, return; end
+                obj.remaining = maxPris;
+                obj.unknownRemaining = maxPris;
+            end
             try
                 n = 1;
                 while true
@@ -22,31 +34,54 @@ classdef UdpPriDump < handle
         end
 
         function incomplete(obj, protocol, id, parts, cause)
+            if obj.stopped || isempty(obj.folder), return; end
             missing = find(cellfun(@isempty, parts)) - 1;
             line = sprintf('PRI incomplete: received=%u expected=%u missing indices (zero-based):%s (%s)', ...
                     numel(parts)-numel(missing), numel(parts), sprintf(' %u', missing), cause);
             obj.append(protocol, id, line);
         end
 
-        function append(obj, protocol, id, status, pkt, reason)
+        function append(obj, protocol, id, status, pkt, reason, activeId)
             % With no datagram, append a summary for a previously seen PRI.
-            if isempty(obj.folder), return; end
+            if obj.stopped || isempty(obj.folder), return; end
             try
-                if nargin < 5
-                    record = sprintf('%s\n\n', status);
-                else
-                    obj.sequence = obj.sequence + 1;
-                    record = sprintf('Datagram sequence=%u protocol=%s bytes=%u status=%s\n', ...
-                                     obj.sequence, upper(protocol), numel(pkt), status);
-                    if ~isempty(reason), record = [record 'ERROR: ' reason newline]; end
-                    record = [record describe(protocol, pkt) ddc_data(protocol, pkt)];
-                end
+                summary = nargin < 5;
+                if ~summary, obj.sequence = obj.sequence + 1; end
                 if isempty(id)
+                    % Unidentifiable packets have a separate allowance.
+                    if obj.unknownRemaining == 0, return; end
+                    if obj.unknownRemaining > 0, obj.unknownRemaining = obj.unknownRemaining - 1; end
                     name = sprintf('unknown_%010u.txt', obj.sequence);
                 else
                     name = sprintf('%s_pri_%010u.txt', protocol, id);
                 end
                 path = fullfile(obj.folder, name);
+                if ~isempty(id) && obj.remaining >= 0
+                    % The session's files identify earlier PRIs without an
+                    % in-memory list. The most recent new ID is the fast path.
+                    if ~strcmp(name, obj.newestPri) && ~exist(path, 'file')
+                        if obj.remaining == 0
+                            % A stray packet for an unrelated ID does not end
+                            % the PRI that the receiver is still assembling.
+                            if nargin >= 7 && ~isempty(activeId) && id ~= activeId, return; end
+                            obj.stopped = true;
+                            return
+                        end
+                        obj.newestPri = name;
+                        obj.remaining = obj.remaining - 1;
+                    end
+                    % Write the final packet or summary, then ignore all input.
+                    obj.stopped = obj.remaining == 0 && strcmp(name, obj.newestPri) && ...
+                        (summary || strcmp(status, 'complete') || strcmp(status, 'incomplete'));
+                end
+                if summary
+                    record = sprintf('%s\n\n', status);
+                else
+                    record = sprintf('Datagram sequence=%u protocol=%s bytes=%u status=%s\n', ...
+                                     obj.sequence, upper(protocol), numel(pkt), status);
+                    if ~isempty(reason), record = [record 'ERROR: ' reason newline]; end
+                    record = [record describe(protocol, pkt) ddc_data(protocol, pkt)];
+                end
                 [fid, msg] = fopen(path, 'ab');
                 if fid < 0, error('%s: %s', path, msg); end
                 try

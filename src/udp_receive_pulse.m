@@ -10,8 +10,8 @@ function [hdr, I, Q, spectrum] = udp_receive_pulse(rx, format)
 %   TVR frame in either packet order. I and Q are baseband column vectors,
 %   spectrum is the real IF column (empty for RDDC). Only the previous PRT
 %   is on the wire, so hdr.prevPri_s does not imply the current PRI.
-%   A receiver opened with cfg.udp.dump.enable writes each datagram, even
-%   when invalid, under rx.dump.folder before continuing or returning.
+%   With cfg.udp.dump.enable, capture includes invalid datagrams. Reception
+%   continues after the session reaches cfg.udp.dump.maxPris.
 
 dump = [];
 if isfield(rx, 'dump'), dump = rx.dump; end
@@ -97,7 +97,7 @@ while isempty(frame) || received < count
             end
         end
     end
-    if ~isempty(dump), dump.append(format, p.id, status, pkt, reason); end
+    if ~isempty(dump), dump.append(format, p.id, status, pkt, reason, frame); end
 end
 
 if tvr

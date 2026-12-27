@@ -6,12 +6,24 @@ folder = tempname();
 mkdir(folder);
 cleanup = onCleanup(@() rmdir(folder, 's')); %#ok<NASGU>
 cfg = radar_config();
-assert(~cfg.udp.dump.enable && isempty(udp_dump_folder(cfg)));
+assert(~cfg.udp.dump.enable && cfg.udp.dump.maxPris == -1 && isempty(udp_dump_folder(cfg)));
 assert(isempty(udp_dump_folder(struct())));
 bad = cfg;
 bad.udp.dump.enable = 2;
 invalid_setting(bad, 'cfg.udp.dump.enable');
 bad.udp.dump.enable = true;
+for value = [false true]
+    bad.udp.dump.maxPris = value;
+    [path, limit] = udp_dump_folder(bad);
+    assert(isequal(limit, double(value)) && isempty(path) == ~value);
+end
+for limit = {-2, 0.5, 2^31, [1 2], [true false], NaN, Inf, '1'}
+    bad.udp.dump.maxPris = limit{1};
+    invalid_setting(bad, 'cfg.udp.dump.maxPris');
+end
+bad.udp.dump = rmfield(bad.udp.dump, 'maxPris');
+[legacyFolder, legacyLimit] = udp_dump_folder(bad);
+assert(strcmp(legacyFolder, bad.udp.dump.folder) && legacyLimit == -1);
 for path = {' ', ['log' char(10)], repmat('x', 1, 1024)}
     bad.udp.dump.folder = path{1};
     invalid_setting(bad, 'cfg.udp.dump.folder');
@@ -45,6 +57,15 @@ assert(isempty(rx.dump) && ~exist(cfg.udp.dump.folder, 'dir'));
 if strcmp(rx.kind, 'java'), rx.obj.close(); end
 clear rx
 cfg.udp.dump.enable = true;
+cfg.udp.dump.maxPris = 0;
+rx = udp_receiver_open(cfg.udp.port, 1, cfg);
+udp_send_packets(tx, p);
+[h, a, b] = udp_receive_pulse(rx);
+assert(h.pulseNumber == 34 && isequal(a, I) && isequal(b, Q));
+assert(isempty(rx.dump) && ~exist(cfg.udp.dump.folder, 'dir'));
+if strcmp(rx.kind, 'java'), rx.obj.close(); end
+clear rx
+cfg.udp.dump.maxPris = -1;
 rx = udp_receiver_open(cfg.udp.port, 0.3, cfg);
 session = rx.dump.folder;
 assert(strcmp(session, fullfile(cfg.udp.dump.folder, 'capture_0001')));
@@ -126,12 +147,7 @@ assert(h.pulseNumber == 36);
 expect(fileread(fullfile(session, 'rddc_pri_0000000035.txt')), 'status=late', ...
        'PRI incomplete: received=1 expected=2 missing indices (zero-based): 1');
 udp_send_datagram(tx, last{2});
-try
-    udp_receive_pulse(rx, 'rddc');
-    error('Expected receiver timeout.');
-catch err
-    expect(err.message, 'udp_receive_pulse: timeout');
-end
+expect_timeout(rx);
 expect(fileread(fullfile(session, 'rddc_pri_0000000036.txt')), 'missing indices (zero-based): 0 (timeout)');
 
 % Sessions never overwrite previous files. Losing write access must not
@@ -149,8 +165,104 @@ udp_send_packets(tx, p);
 assert(strcmp(id, 'udp:dump') && isempty(rx.dump.folder));
 assert(h.pulseNumber == 34 && isequal(a, I) && isequal(b, Q));
 if strcmp(rx.kind, 'java'), rx.obj.close(); end
+clear rx
+hdr.pulseNumber = 34;
+check_limits(cfg, tx, p, next, last, udp_make_vbdr(hdr, x, -x, board));
 ok = true;
-fprintf('RDDC and VBDR PRI dumps, signed DDC data, rejected packets, timeout and write failure passed\n');
+fprintf('RDDC and VBDR PRI dumps, capture limits, signed DDC data and errors passed\n');
+end
+
+function expect_timeout(rx)
+try
+    udp_receive_pulse(rx, 'rddc');
+    error('Expected receiver timeout.');
+catch err
+    expect(err.message, 'udp_receive_pulse: timeout');
+end
+end
+
+function check_limits(cfg, tx, p, next, last, vbdr)
+% RDDC and VBDR with the same counter are distinct. Limit unknown files
+% separately and finish the final frame, even when IF arrives first.
+cfg.udp.dump.maxPris = 2;
+rx = udp_receiver_open(cfg.udp.port, 0.3, cfg);
+session = rx.dump.folder;
+unknown = uint8([1 2 3]);
+udp_send_packets(tx, {unknown, unknown, unknown});
+expect_timeout(rx);
+assert(numel(dir(fullfile(session, '*.txt'))) == 2);
+udp_send_packets(tx, p);
+h = udp_receive_pulse(rx);
+assert(h.pulseNumber == 34);
+packets = {vbdr{2}, vbdr{2}, vbdr{1}};
+udp_send_packets(tx, packets);
+[h, x, y, z] = udp_receive_pulse(rx, 'vbdr');
+assert(h.frameNumber == 34 && x(1) == 1 && y(1) == -1 && z(1) == -1);
+udp_send_packets(tx, vbdr);
+[h, a, b, c] = udp_receive_pulse(rx, 'vbdr');
+assert(h.frameNumber == 34 && isequal(a, x) && isequal(b, y) && isequal(c, z));
+assert(strcmp(rx.dump.folder, session) && numel(dir(fullfile(session, '*.txt'))) == 4);
+assert(numel(dir(fullfile(session, 'unknown_*.txt'))) == 2);
+expect(check_packets(session, 'rddc_pri_0000000034.txt', p, 64), 'sequence=4 ');
+expect(check_packets(session, 'vbdr_pri_0000000034.txt', packets, 80), 'status=complete');
+if strcmp(rx.kind, 'java'), rx.obj.close(); end
+clear rx
+
+% A rejected header identifies PRI 35 before 34 completes. Late packets
+% and duplicates still use their original files. A stray rejected packet
+% for 36 must not cut off the last packet of 35.
+rx = udp_receiver_open(cfg.udp.port, 1, cfg);
+session = rx.dump.folder;
+early = next{1}(1:8);
+udp_send_packets(tx, [{p{1}, early, p{2}, next{1}, p{1}, last{1}(1:8), next{1}, next{2}, unknown}, next, last]);
+for id = [34 35 35 36]
+    [h, a, b] = udp_receive_pulse(rx);
+    assert(h.pulseNumber == id && a(1) == -32768 && b(1) == 32767);
+end
+assert(numel(dir(fullfile(session, '*.txt'))) == 2);
+expect(check_packets(session, 'rddc_pri_0000000034.txt', [p, p(1)], 64), 'status=late');
+s = check_packets(session, 'rddc_pri_0000000035.txt', [{early}, next(1), next], 64);
+expect(s, 'status=rejected', 'status=duplicate', 'status=complete');
+if strcmp(rx.kind, 'java'), rx.obj.close(); end
+clear rx
+
+% An incomplete PRI consumes one slot. A timeout ends capture immediately.
+cfg.udp.dump.maxPris = 1;
+rx = udp_receiver_open(cfg.udp.port, 0.3, cfg);
+session = rx.dump.folder;
+udp_send_datagram(tx, p{1});
+expect_timeout(rx);
+udp_send_packets(tx, [{unknown}, p]);
+h = udp_receive_pulse(rx);
+assert(h.pulseNumber == 34 && numel(dir(fullfile(session, '*.txt'))) == 1);
+s = fileread(fullfile(session, 'rddc_pri_0000000034.txt'));
+assert(numel(strfind(s, 'Datagram sequence=')) == 1);
+expect(s, 'missing indices (zero-based): 1 (timeout)');
+if strcmp(rx.kind, 'java'), rx.obj.close(); end
+clear rx
+
+% Also end on a summary during reassembly, invalid coverage, or the next
+% distinct ID when only malformed packets arrived for the first one.
+overlap = p{2}; overlap(29) = 0;
+cases = {{p{1}}, {p{1}, overlap}, {p{1}(1:8)}};
+messages = {'PRI incomplete: received=1 expected=2', 'status=incomplete', 'status=rejected'};
+for k = 1:numel(cases)
+    rx = udp_receiver_open(cfg.udp.port, 1, cfg);
+    session = rx.dump.folder;
+    udp_send_packets(tx, cases{k});
+    if k == 2, udp_send_datagram(tx, unknown); end
+    udp_send_packets(tx, [next, {unknown}, p]);
+    h = udp_receive_pulse(rx);
+    assert(h.pulseNumber == 35);
+    h = udp_receive_pulse(rx);
+    assert(h.pulseNumber == 34);
+    assert(numel(dir(fullfile(session, '*.txt'))) == 1);
+    s = fileread(fullfile(session, 'rddc_pri_0000000034.txt'));
+    assert(numel(strfind(s, 'Datagram sequence=')) == numel(cases{k}));
+    expect(s, messages{k});
+    if strcmp(rx.kind, 'java'), rx.obj.close(); end
+    clear rx
+end
 end
 
 function s = check_packets(folder, name, expected, header)

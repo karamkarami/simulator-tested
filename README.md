@@ -1470,21 +1470,36 @@ datagrams.
 
 ### Inspect received UDP data by PRI
 
-For a short diagnostic run, change these two settings in `radar_config.m`.
+For a short diagnostic run, set the capture options in `radar_config.m`.
 Capture defaults to off and works independently of the sender switch
 `cfg.udp.enable`.
 
 ```matlab
 cfg.udp.dump.enable = true;
 cfg.udp.dump.folder = fullfile(cfg.io.outFolder, 'udp_pri');
+cfg.udp.dump.maxPris = 10;
 ```
 
+With this example, the receiver saves the first 10 PRIs of the session and
+continues processing the entire stream. Set `maxPris` to `-1` for unlimited
+capture (the default, including older configurations) or `0` for no text
+files or capture directory. The counter resets when the receiver reopens.
+This limit also applies to replay. It leaves binary `--record` output alone.
+
+The receiver counts distinct pulse or frame numbers in arrival order. Both
+VBDR subchannels and all RDDC packets for the same PRI share a slot.
+Missing numbers do not consume slots. Incomplete or malformed PRIs with
+readable identifiers do count, so they remain available for diagnosis.
+The last selected PRI includes its final packet or missing-packet summary.
+During a finite capture of N PRIs, up to N extra `unknown_*.txt` files
+preserve unidentifiable datagrams without using any PRI slots.
+All text output stops when the last selected PRI ends.
+
 * **CLion on Linux or Windows** — Run `radar_export_config` in the
-  receiver project after changing either setting, then restart
+  receiver project after changing the capture settings, then restart
   `radar_receiver` with that configuration. Alternatively, run
   `export_receiver_config(radar_config())` from MATLAB to update both
   projects. The receiver prints the session directory at startup.
-  These settings also apply to `--replay`.
 * **MATLAB or Octave** — Open a receiver and read one PRI per call.
   Use `rx.dump.folder` to see the session directory. The two-argument
   `udp_receiver_open` also reads the settings from `radar_config.m`.

@@ -1369,12 +1369,20 @@ static int udp_format(void)
 }
 
 /* As in udp_dump_folder.m. Older configurations have no dump settings. */
-static const char *udp_dump_folder(void)
+static const char *udp_dump_folder(int *maxPris)
 {
+    *maxPris = -1;
     if (!has("udp.dump")) return NULL;
     const double enable = num("udp.dump.enable");
     if (enable == 0) return NULL;
     if (enable != 1) fail("cfg.udp.dump.enable must be true or false.");
+    if (has("udp.dump.maxPris")) {
+        const double n = num("udp.dump.maxPris");
+        if (!(n >= -1 && n <= INT32_MAX && n == floor(n)))
+            fail("cfg.udp.dump.maxPris must be an integer from -1 to 2147483647.");
+        *maxPris = (int)n;
+        if (*maxPris == 0) return NULL;
+    }
     const char *folder = str("udp.dump.folder");
     const size_t n = strlen(folder);
     if (strspn(folder, " ") == n || n > 1023)  /* leave room for NUL in RadarConfig.udpDumpFolder */
@@ -1429,7 +1437,8 @@ static void board_check(int isVbdr, int mode, const Wave *wv, int nDdc, double t
 
 static void export_config(void)
 {
-    const char *dumpFolder = udp_dump_folder();
+    int dumpMaxPris;
+    const char *dumpFolder = udp_dump_folder(&dumpMaxPris);
     const char *names[2] = { "short", "long" };
     char p[96], q[96];
     const double c = num("const.c");
@@ -2364,6 +2373,7 @@ static void export_config(void)
         Rec *r = add_rec("udpDumpFolder", 1, (int)strlen(dumpFolder), 0);
         for (int i = 0; i < r->cols; i++) r->re[i] = (unsigned char)dumpFolder[i];
     }
+    if (dumpMaxPris >= 0) rec_scalar("udpDumpMaxPris", dumpMaxPris);
 
     /* scan-to-scan PRF: the slow-time settings above are those of PRF 1; one set per PRF (prefix
      * s2s<j>_), selected by the receiver with the stagger index of the PRI header */

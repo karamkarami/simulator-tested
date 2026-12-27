@@ -435,6 +435,7 @@ static int handle_datagram(UdpInput *in, size_t len, PriData *pri)
     const int valid = in->format == UDP_FORMAT_VBDR ? parse_vbdr(in->dgram, len, &h)
                                                      : parse_valid(in->dgram, len, &h);
     int delivered = 0;
+    DumpEvent event = in->active ? DUMP_UNRELATED : DUMP_PACKET;
     const char *status = "rejected";
     if (!valid) {
         in->stats.foreign++;
@@ -442,11 +443,12 @@ static int handle_datagram(UdpInput *in, size_t len, PriData *pri)
         status = check_pulse(in, &h);
         if (!status) {
             delivered = add_packet(in, &h, len, pri);
+            event = in->active ? DUMP_PACKET : DUMP_PRI_END;
             status = delivered ? "complete" : in->active ? "accepted" : "incomplete (gap or overlap in sample ranges)";
         }
     }
     if (in->dump)
-        udp_dump_packet(in->dump, in->format, in->dgram, len, in->stats.datagrams, status);
+        udp_dump_packet(in->dump, in->format, in->dgram, len, in->stats.datagrams, status, event);
     return delivered;
 }
 
@@ -756,11 +758,22 @@ void udp_input_set_format(UdpInput *in, int format)
 
 const char *udp_input_set_dump(UdpInput *in, const char *folder, char *err, size_t errLen)
 {
+    return udp_input_set_dump_limit(in, folder, -1, err, errLen);
+}
+
+const char *udp_input_set_dump_limit(UdpInput *in, const char *folder, int maxPris, char *err, size_t errLen)
+{
+    set_err(err, errLen, "%s", "");
+    if (maxPris < -1) {
+        set_err(err, errLen, "UDP text capture limit must be -1 or a nonnegative integer");
+        return NULL;
+    }
     if (!in || in->dump || in->stats.datagrams) {
         set_err(err, errLen, "capture must be enabled once, before reading UDP");
         return NULL;
     }
-    return udp_dump_open(&in->dump, folder, err, err ? errLen : 0);
+    if (!maxPris) return NULL;
+    return udp_dump_open(&in->dump, folder, maxPris, err, err ? errLen : 0);
 }
 
 void pri_data_free(PriData *pri)

@@ -199,6 +199,7 @@ typedef struct {
      * the VBDR stream finds the stagger position of a PRI from its PRT with them) */
     int     udpFormat;
     char    udpDumpFolder[1024];  /* UTF-8 output directory for per-PRI text dumps, empty when off */
+    int     udpDumpMaxPris;       /* cfg.udp.dump.maxPris: -1 unlimited, 0 off, N first PRIs */
     int     nPriSequence;
     double *priSequence_s;
     /* scan-to-scan PRF (optional in the file: off): one set of slow-time settings per PRF of the
@@ -343,6 +344,9 @@ void udp_input_set_format(UdpInput *in, int format);
 /* Enable text capture before reading. Returns the session directory (owned by
  * in until close) or NULL with a diagnostic in err. Capture is off by default. */
 const char *udp_input_set_dump(UdpInput *in, const char *folder, char *err, size_t errLen);
+/* As above with a session limit. Zero leaves capture off (NULL, no error).
+ * The original udp_input_set_dump() is the unlimited (-1) shorthand. */
+const char *udp_input_set_dump_limit(UdpInput *in, const char *folder, int maxPris, char *err, size_t errLen);
 /* Waits for the next complete PRI. Returns 1 when 'pri' was filled, 0 on
  * timeout, -1 at the end of a replay file or on an error. 'pri' must be
  * zero-initialised before the first call; its buffer is reused. */

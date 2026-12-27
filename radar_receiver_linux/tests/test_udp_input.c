@@ -42,6 +42,7 @@ typedef int sock_t;
 #  define close_socket close
 #endif
 
+#include <errno.h>
 #include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -1007,6 +1008,104 @@ static void test_text_capture(void)
     rmdir("udp text test");
 }
 
+/* Two packets per PRI in both formats. A negative index is a datagram
+ * without enough bytes to identify the PRI. */
+static uint32_t limit_packet(uint8_t *d, int format, uint32_t id, int index)
+{
+    if (index < 0) {
+        memcpy(d, "ABC", 3);
+        return 3;
+    }
+    if (format == UDP_FORMAT_VBDR) return vbdr_packet(d, id, 1, index, 50, 1200);
+    TestPri p = g_a;
+    p.pulse = id;
+    p.nCh = 1;
+    p.nSamples = 4;
+    p.perPacket = 8;
+    return (uint32_t)make_packet(d, &p, index);
+}
+
+static void test_text_capture_limit(int format)
+{
+    /* Limit 1 ends on an incomplete PRI. Limit 2 must stop on completion
+     * of 103 before its late duplicate. Limit 3 also tests the independent
+     * cap on unknown datagrams, a late repeat of 100 and an unseen late
+     * PRI 104 between the two packets of the final PRI 105. */
+    static const struct { uint32_t id; int index; } packets[] = {
+        {0, -1}, {100, 1}, {100, 1}, {103, 1}, {103, 1}, {103, 0}, {103, 0},
+        {0, -1}, {0, -1}, {0, -1}, {100, 0}, {105, 0}, {104, 0}, {105, 1}
+    };
+    const char *root = "udp limited test";
+    const int vbdr = format == UDP_FORMAT_VBDR;
+    const unsigned header = vbdr ? 80 : 64;
+    uint8_t bytes[9000];
+    FILE *f = fopen(RECORD_FILE, "wb");
+    CHECK(f != NULL);
+    if (!f) return;
+    for (size_t i = 0; i < sizeof packets / sizeof packets[0]; ++i) {
+        uint32_t n = limit_packet(bytes, format, packets[i].id, packets[i].index);
+        write_record(f, bytes, n);
+    }
+    fclose(f);
+    for (int limit = 1; limit <= 3; ++limit) {
+        char dir[256], err[256] = "";
+        UdpInput *in = udp_input_open(0, NULL, RECORD_FILE, err, sizeof err);
+        CHECK(in != NULL);
+        if (!in) break;
+        udp_input_set_format(in, format);
+        CHECK(!udp_input_set_dump_limit(in, root, -2, err, sizeof err) && err[0]);
+        CHECK(!udp_input_set_dump_limit(in, root, 0, err, sizeof err) && !err[0]);
+        CHECK(rmdir(root) == -1 && errno == ENOENT);
+        const char *session = udp_input_set_dump_limit(in, root, limit, err, sizeof err);
+        CHECK(session && strlen(session) < sizeof dir);
+        if (!session || strlen(session) >= sizeof dir) { udp_input_close(in); break; }
+        strcpy(dir, session);
+
+        PriData pri = {0};
+        UdpStats stats;
+        CHECK(udp_input_next(in, &pri, 0) == 1 && pri.pulseNumber == 103);
+        CHECK(udp_input_next(in, &pri, 0) == 1 && pri.pulseNumber == 105);
+        CHECK(udp_input_next(in, &pri, 0) == -1);
+        udp_input_stats(in, &stats);
+        check_stats(&stats, 14, 6, 2, 1);
+        udp_input_close(in);
+        pri_data_free(&pri);
+
+        CHECK(strstr(read_dump(dir, "unknown_0000000001.txt"), "truncated header"));
+        if (limit == 3) {
+            CHECK(strstr(read_dump(dir, "unknown_0000000008.txt"), "truncated header"));
+            CHECK(strstr(read_dump(dir, "unknown_0000000009.txt"), "truncated header"));
+        }
+        const char *text = read_dump(dir, vbdr ? "vbdr_pri_0000000100.txt" : "rddc_pri_0000000100.txt");
+        CHECK(strstr(text, "status=duplicate"));
+        CHECK(strstr(text, "received=1 expected=2 missing indices (zero-based): 0"));
+        if (limit < 3) CHECK(!strstr(text, "status=late"));
+        if (limit >= 2) {
+            text = read_dump(dir, vbdr ? "vbdr_pri_0000000103.txt" : "rddc_pri_0000000103.txt");
+            CHECK(strstr(text, "status=duplicate") && strstr(text, "status=complete"));
+            for (int i = 3; i <= (limit == 2 ? 5 : 6); ++i) {
+                uint32_t n = limit_packet(bytes, format, packets[i].id, packets[i].index);
+                text = check_ddc_data(text, bytes + header, n - header);
+            }
+            CHECK(!*text);
+        }
+        if (limit == 3) {
+            text = read_dump(dir, vbdr ? "vbdr_pri_0000000105.txt" : "rddc_pri_0000000105.txt");
+            CHECK(strstr(text, "status=complete"));
+            for (int i = 0; i < 2; ++i) {
+                uint32_t n = limit_packet(bytes, format, 105, i);
+                text = check_ddc_data(text, bytes + header, n - header);
+            }
+            CHECK(!*text);
+        }
+        /* read_dump removed exactly the expected files. Any additional
+         * PRI or unknown file beyond the limit leaves the directory nonempty. */
+        CHECK(rmdir(dir) == 0);
+        CHECK(rmdir(root) == 0);
+    }
+    remove(RECORD_FILE);
+}
+
 int main(void)
 {
     UdpStats netStats;
@@ -1042,6 +1141,8 @@ int main(void)
     test_vbdr();
     test_vbdr_prt();
     test_text_capture();
+    test_text_capture_limit(UDP_FORMAT_RDDC);
+    test_text_capture_limit(UDP_FORMAT_VBDR);
 
 #ifdef _WIN32
     WSACleanup();

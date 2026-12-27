@@ -185,14 +185,32 @@ ok = check(abs(V.noise_dB - 10*log10(500)) < 0.5 && hi - lo < 0.5, sprintf(['PPI
            '27.0 dB), %.2f dB of variation while the antenna crosses a mountain sector'], V.noise_dB, hi - lo)) && ok;
 
 %% 7) the same receiver configuration from MATLAB and from C
+c = base;
+c.udp.dump.enable = true;
+c.udp.dump = rmfield(c.udp.dump, 'maxPris');
+[folder, limit] = udp_dump_folder(c);
+ok = check(strcmp(folder, c.udp.dump.folder) && limit == -1, 'UDP capture without maxPris is unlimited') && ok;
+c.udp.dump.folder = '';
+c.udp.dump.maxPris = 0;
+[folder, limit] = udp_dump_folder(c);
+ok = check(isempty(folder) && limit == 0, 'UDP maxPris = 0 needs no folder') && ok;
+good = true;
+for invalid = {-2, 0.5, 2147483648, NaN, Inf, [], [1 2], '1', 1i}
+    c.udp.dump.maxPris = invalid{1};
+    msg = error_of(@() udp_dump_folder(c));
+    good = good && ~isempty(strfind(msg, 'cfg.udp.dump.maxPris'));
+end
+ok = check(good, 'UDP maxPris rejects invalid limits') && ok;
 exe = fullfile(receiver_dir(), 'build', 'radar_export_config');
 if ispc, exe = [exe '.exe']; end
 if exist(exe, 'file')
     cases = {'', {}
              'cfg.udp.dump.enable = true; cfg.udp.dump.folder = ''PRI traces/RDDC'';', ...
                  {'udp.dump.enable', true; 'udp.dump.folder', 'PRI traces/RDDC'}
-             'cfg.udp.format = ''vbdr''; cfg.udp.dump.enable = true; cfg.udp.dump.folder = ''PRI traces/VBDR'';', ...
-                 {'udp.format', 'vbdr'; 'udp.dump.enable', true; 'udp.dump.folder', 'PRI traces/VBDR'}
+             'cfg.udp.dump.enable = true; cfg.udp.dump.maxPris = 0; cfg.udp.dump.folder = '''';', ...
+                 {'udp.dump.enable', true; 'udp.dump.maxPris', 0; 'udp.dump.folder', ''}
+             'cfg.udp.format = ''vbdr''; cfg.udp.dump.enable = true; cfg.udp.dump.folder = ''PRI traces/VBDR''; cfg.udp.dump.maxPris = 5;', ...
+                 {'udp.format', 'vbdr'; 'udp.dump.enable', true; 'udp.dump.folder', 'PRI traces/VBDR'; 'udp.dump.maxPris', 5}
              'cfg.udp.format = ''vbdr''; cfg.wave.short.codeIndex = 4; cfg.wave.long.codeIndex = 4; cfg.wave.short.fc_Hz = 178e6; cfg.wave.long.fc_Hz = 178e6;', ...
                  {'udp.format', 'vbdr'; 'wave.short.codeIndex', 4; 'wave.long.codeIndex', 4; ...
                   'wave.short.fc_Hz', 178e6; 'wave.long.fc_Hz', 178e6}
