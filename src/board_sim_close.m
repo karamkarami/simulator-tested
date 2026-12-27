@@ -1,5 +1,5 @@
 function board_sim_close(b)
-%BOARD_SIM_CLOSE  Close the listener and current TVR client, even if the
+%BOARD_SIM_CLOSE  Close the listener and current TCP client, even if the
 %   caller holds the struct returned before the client was accepted.
 if isempty(b), return; end
 if isfield(b, 'obj')

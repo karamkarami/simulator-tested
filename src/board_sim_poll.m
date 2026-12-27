@@ -1,5 +1,5 @@
 function b = board_sim_poll(b)
-%BOARD_SIM_POLL  Serve up to 64 fixed-width TVR commands without waiting.
+%BOARD_SIM_POLL  Serve up to 64 fixed-width board commands without waiting.
 %   One read of at most 1024 bytes plus at most 15 buffered bytes. A
 %   partial TCP write must finish before reading any more commands.
 if isempty(b) || ~b.obj.isOpen(), return; end
@@ -41,7 +41,7 @@ starts = regexp(stream, 'CNTL [WRwr] 0[xX][0-9A-Fa-f]{2} 0[xX][0-9A-Fa-f]{2}', '
 replies = cell(1, numel(starts));
 for j = 1:numel(starts)
     line = stream(starts(j):starts(j)+15);
-    [replies{j}, b.regs, info] = board_command(line, b.regs);
+    [replies{j}, b.regs, info] = board_command(line, b.regs, b.format);
     b.nCommands = b.nCommands + 1;
     if b.verbose, fprintf('board command: %s\n', info); end
 end

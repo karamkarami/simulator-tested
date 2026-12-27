@@ -3280,7 +3280,7 @@ private:
         return page;
     }
 
-    /* Radar Settings (VBDR board): every change is sent to the board and read back (board_control.c);
+    /* Radar Settings (RDDC and TVR): every change is sent to the board and read back (board_control.c);
      * the receiver uses a new mode, phase code, stagger pattern, rotation speed or carrier when the
      * board confirms it. */
     QWidget *buildRadarSettings(QWidget *page)

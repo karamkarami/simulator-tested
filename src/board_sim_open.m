@@ -1,5 +1,5 @@
 function b = board_sim_open(cfg, sys, verbose)
-%BOARD_SIM_OPEN  Start the simulated TVR control board on cfg.board.port (TCP).
+%BOARD_SIM_OPEN  Start the simulated RDDC or TVR board on cfg.board.port (TCP).
 %   MATLAB and Octave use Java NIO. board_sim_poll serves one connection
 %   at a time without blocking the PRI loop. Writes update the simulated
 %   registers, leaving the generated or recorded radar data unchanged.
@@ -7,7 +7,7 @@ function b = board_sim_open(cfg, sys, verbose)
 if nargin < 3, verbose = true; end
 b = [];
 if ~isfield(cfg, 'board'), return; end
-b.regs = board_registers(cfg, sys);
+[b.regs, b.format] = board_registers(cfg, sys);
 b.verbose = verbose;
 b.nCommands = 0;
 b.partial = '';
@@ -25,7 +25,7 @@ try
     b.port = listener.getLocalPort();
 catch err
     board_sim_close(b);
-    warning('board_sim_open: cannot listen for TVR commands on TCP port %d: %s', cfg.board.port, err.message);
+    warning('board_sim_open: cannot listen for board commands on TCP port %d: %s', cfg.board.port, err.message);
     b = [];
     return
 end

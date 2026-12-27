@@ -11,8 +11,8 @@ processing chain (CFAR, tracker, windows, CPI buffer, ...; see "Radar
 modes"). The PRF is fixed, staggered or changes from scan to scan.
 
 The code needs no MATLAB toolbox. UDP streaming uses `udpport` or Java.
-The TVR board simulator in MATLAB and Octave uses Java NIO and needs the
-JVM enabled. The code was tested with GNU Octave 8.4.
+TCP control for RDDC and TVR in MATLAB and Octave uses Java NIO and
+requires the JVM. The code was tested with GNU Octave 8.4.
 The folders `radar_receiver_windows/` and
 `radar_receiver_linux/` (two CLion projects with the same sources) hold a C
 version of the whole receiver processing (CMake project for CLion). It
@@ -1532,21 +1532,23 @@ returns `[hdr,I,Q,spectrum] = udp_receive_pulse(rx,'vbdr')`. Replay with
 
 ### Board commands
 
-For **TVR**, the C receiver's PPI is the TCP client. It connects to
+For both **RDDC** and **TVR (VBDR)**, the C receiver's PPI is the TCP
+client. It connects to
 `cfg.board.host` on `cfg.board.port` (default **5000**). Use
 `192.168.100.17` for the board or `127.0.0.1` for a local simulator.
 The board sends replies over the same persistent TCP connection. The
 client reconnects when retrying a failed exchange. The default timeout
-is 0.5 s with one retry. TVR needs no separate reply port. The IQ and
-IF data still travel from the board to the receiver over UDP port 7121.
+is 0.5 s with one retry. Neither format needs a separate reply port.
+Radar data still travel over UDP, by default on port **50000** for RDDC
+and **7121** for TVR IQ and IF.
 
 Each request is **16 ASCII bytes** and each reply is **44 ASCII bytes**.
 Read the full byte count even if TCP splits a message across reads or
 combines several messages. Neither side adds a terminator. CR, LF and
 NUL bytes between messages are tolerated.
 
-To select 178 MHz and then read it back, send the requests in order and
-wait for each reply.
+With the default 150 MHz base, these requests select 178 MHz and read it
+back. Address 0x02 controls F1 in RDDC and the common RF in TVR.
 
 | Request (16 bytes) | Reply (44 bytes) |
 |---|---|
@@ -1561,29 +1563,40 @@ wait for each reply.
 | 0x05 | PRT_index | 0–3, stagger set minus one (0 for fixed PRI) |
 | 0x28 | Operation_Mode | 0 operational, 1 simulation |
 
-**TVR simulators.** Each of these programs can serve as the board's TCP
-server while sending UDP data. Run one server per TCP port.
+**RDDC** keeps its own register map. Mode 0 has separate F1 and F2
+registers. In mode 1 only F2 is active.
+
+| Address | RDDC setting |
+|---|---|
+| 0x00 | Radar mode |
+| 0x01 | One-based phase code, 0 for LFM |
+| 0x02, 0x03 | F1, F2 in whole MHz above `cfg.fcMin_Hz` |
+| 0x05 | One-based stagger set, 0 for fixed PRI |
+| 0x28 | Operation mode, 1 through `cfg.board.nOperationModes` |
+| 0x29–0x2C | STC for Main, J1, J2 and J3 |
+| 0x2D–0x30 | Gain for Main, J1, J2 and J3 |
+| 0x32 | Simulator RPM when `cfg.board.sendRpm` is enabled |
+
+**Simulators.** Run one TCP server per port. These examples use RDDC.
+Select `vbdr` instead for TVR.
 
 | Program | Control port |
 |---|---|
-| `run_radar_sim(cfg)` with `cfg.udp.enable = true` and `cfg.udp.format = 'vbdr'` | `cfg.board.port` |
-| `replay_ddc_udp(folder,'format','vbdr')` | `cfg.board.port` from `radar_config.m`. Use `'board',false` to disable control. |
-| `radar_live_sim --format vbdr` | `cfg.board.port` or `--board-port N` |
-| `radar_stream_send folder --format vbdr` | 5000 or `--board-port N` |
+| `run_radar_sim(cfg)` with `cfg.udp.enable = true` and `cfg.udp.format = 'rddc'` | `cfg.board.port` |
+| `replay_ddc_udp(folder,'format','rddc')` | `cfg.board.port` from `radar_config.m`. Use `'board',false` to disable control. |
+| `radar_live_sim --format rddc` | `cfg.board.port` or `--board-port N` |
+| `radar_stream_send folder --format rddc` | `cfg.board.port` (5000 by default) or `--board-port N` |
 
 The C tools accept `--no-board` to disable board control. The servers
 retain register writes for readback. Only `radar_live_sim` adapts its
-signal to those writes. For the other senders, start a new run or replay
-with matching settings after changing modes. The receiver discards TVR
-frames with an incompatible record length, carrier or phase code.
-
-**RDDC control** uses UDP. The PPI sends commands to `cfg.board.host` on
-`cfg.board.port` (default 5000). The simulator replies to
-`cfg.board.pcHost` on `cfg.board.replyPort` (default 5100).
+signal to those writes. RDDC replay starts with the active mode's settings
+from `radar_config.m` because recordings lack a register bank. Writes
+during replay leave the recorded data unchanged. For TVR, the receiver
+discards frames with an incompatible record length, carrier or phase code.
 
 ### Radar Settings of the PPI
 
-TVR exposes only the five registers above. The additional simulator
+TVR exposes only the five registers in the TVR table. The additional simulator
 settings described here apply to RDDC. The tab *Controls* of the C
 receiver's PPI has, below *Logging*, the
 section **Radar Settings**: the dropdowns Radar Mode (the modes of
@@ -1689,7 +1702,7 @@ budget.
 | `test_udp_stream` | the DDC output of a PRI sent over UDP to localhost is received bit-exact, with its header |
 | `test_vbdr` | TVR header bytes, both channels, mode changes, frame rollover, UDP loopback and recording replay |
 | `test_tvr_generation` | onset and frequency of the late echo at the real IF gate in both modes, with the C generator when built |
-| `test_board` | TVR register addresses, valid ranges and TCP command replies |
+| `test_board` | RDDC and TVR register maps, TCP framing, replies and reconnection |
 | `test_ddc_replay` | a short run saves only the DDC files (no raw data); `replay_ddc_udp` sends them to localhost bit-exact, with the PRI timing (median delay below 10 % of the PRI); when built, the C sender `radar_stream_send` sends them (saved with `-v6` and `-v7`) bit-exact as well |
 | `test_generate_ddc` | `generate_ddc_files`: without noise its DDC files equal those of `run_radar_sim` bit by bit (2 and 4 MHz, header included); with noise a pulse gives the same file whatever other pulses are generated (order and number of workers do not matter) |
 | `test_short_pulse_ghost` | a strong target at 65 km is detected, and its short-pulse echo in the long window gives no ghost plot |

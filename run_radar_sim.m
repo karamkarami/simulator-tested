@@ -88,9 +88,6 @@ udp = [];
 if cfg.udp.enable
     udp = udp_sender_open(cfg.udp, sys.vbdr);
     closeUdp = onCleanup(@() udp_sender_close(udp));   %#ok<NASGU> closes it at the end, also after an error
-end
-board = [];                                             % VBDR: the simulator answers the board commands
-if cfg.udp.enable && strcmp(sys.vbdr.format, 'vbdr')
     board = board_sim_open(cfg, sys, cfg.console.enable);
     closeBoard = onCleanup(@() board_sim_close(board)); %#ok<NASGU>
 end

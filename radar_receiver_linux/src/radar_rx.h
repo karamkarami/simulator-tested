@@ -703,11 +703,11 @@ void ppi_post_geometry(double maxRange_m, double vMin_mps, double vMax_mps);
 void ppi_post_timing(const ProcessorTiming *timing, const char *detectionName, const char *trackingName);
 
 /* ------------------------------------------------------------------------ */
-/* VBDR board: commands (board_link.c), settings of the modes (radar_settings.c) */
+/* RDDC and TVR commands (board_link.c), mode settings (radar_settings.c)    */
 /* and the control of the PPI (board_control.c)                              */
 /* ------------------------------------------------------------------------ */
 
-/* Registers of the board (README "VBDR stream and board control"): the commands are ASCII text
+/* Registers of the board (README "Board commands"): the commands are ASCII text
  * "CNTL W 0xAA 0xVV" (write VV to address AA) and "CNTL R 0xAA 0x00" (read); the board answers
  * "<command> Returned Value = 0x%08X" (write: 0, read: the value in the low byte). */
 enum { BOARD_MODE = 0, BOARD_CODE, BOARD_F1, BOARD_F2, BOARD_STAGGER, BOARD_OPMODE,
@@ -726,10 +726,8 @@ int  board_parse_command(const char *text, int *write, int *address, int *value)
 /* Parses an answer to the command (write, address, value): returns 1 with *returned, else 0. */
 int  board_parse_reply(const char *text, int write, int address, int value, uint32_t *returned);
 
-/* RDDC uses UDP with a separate reply port. TVR connects to the board on the
- * first command and reuses the same TCP connection for commands and replies. */
+/* The first command opens a TCP connection shared by commands and replies. */
 typedef struct BoardLink BoardLink;
-BoardLink *board_link_open(const char *host, int port, int replyPort, char *err, size_t errLen);
 BoardLink *board_link_open_tcp(const char *host, int port, char *err, size_t errLen);
 /* One command with its answer: waits timeout_s for it and sends it again up to 'retries' times.
  * Returns 1 with *returned, 0 when the board did not answer, -1 on a socket error. */
@@ -737,14 +735,12 @@ int  board_link_exchange(BoardLink *l, int write, int address, int value, double
                          uint32_t *returned);
 void board_link_close(BoardLink *l);
 
-/* Simulator: NULL replyHost selects the TVR TCP server. The RDDC simulator uses
- * its explicit UDP replyHost:replyPort and extended register map. board_sim_poll()
- * answers the commands that arrived (never waits; wait_ms > 0: waits up to that long for the
- * first one) and returns how many; *written (may be NULL) gets a bit per address written
- * (written[addr / 32] bit addr % 32, 8 words). The registers start with regs[256]. */
+/* The TCP server uses the TVR register map if tvr is set, otherwise the
+ * extended RDDC map. board_sim_poll() returns the number of frames processed.
+ * A positive wait_ms sets the maximum wait for the first frame. The optional
+ * written[8] gets a bit per address written (word addr / 32, bit addr % 32). */
 typedef struct BoardSim BoardSim;
-BoardSim *board_sim_open(int port, const char *replyHost, int replyPort, const uint8_t *regs, int verbose,
-                         char *err, size_t errLen);
+BoardSim *board_sim_open(int port, int tvr, const uint8_t *regs, int verbose, char *err, size_t errLen);
 int  board_sim_poll(BoardSim *b, int wait_ms, uint32_t *written);
 uint8_t board_sim_register(const BoardSim *b, int address);
 void board_sim_set_register(BoardSim *b, int address, uint8_t value);
@@ -775,11 +771,12 @@ typedef struct {
     int      nModes;
     ModeInfo modes[8];                 /* cfg.modes.available                                  */
     int      activeMode;               /* cfg.modes.active                                     */
+    ModeSettings initial;              /* active mode with command-line overrides              */
     int      fcMin_MHz, fcMax_MHz;     /* cfg.fcMin_Hz, cfg.fcMax_Hz                            */
     int      nOperationModes, operationMode, sendRpm;
     int      tvr;                      /* TVR VBDR: five registers, zero-based indices, shared RF */
-    char     host[64];                 /* cfg.board: host, port, replyPort, timeout_s, retries   */
-    int      port, replyPort;
+    char     host[64];                 /* cfg.board: host, port, timeout_s, retries              */
+    int      port;
     double   timeout_s;
     int      retries;
     char     mPath[1024];              /* radar_config.m and the statements run after it        */
@@ -792,6 +789,8 @@ typedef struct {
  * Returns 0, or -1 with the message in err. */
 int  board_info_load(const char *mPath, const char *const *sets, int nSets, BoardInfo *bi, char *err, size_t errLen);
 const ModeInfo *board_mode_info(const BoardInfo *bi, int mode);    /* NULL: not available */
+/* Initial register image for live and replay control servers. */
+void board_initial_registers(const BoardInfo *bi, const ModeSettings *settings, uint8_t regs[256]);
 /* 1 when s is a valid setting of the mode (else 0 with the reason in err). */
 int  board_settings_valid(const BoardInfo *bi, int mode, const ModeSettings *s, char *err, size_t errLen);
 /* The receiver configuration of the mode with the settings s (radar_config.m with cfg.modes.active,

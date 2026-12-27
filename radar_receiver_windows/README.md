@@ -481,9 +481,9 @@ the receiver also needs a matching one-channel configuration, e.g.
 `config/radar_config_1ch.bin` for dual pulse. Use RDDC for SLC with
 auxiliary channels.
 
-## Radar Settings (VBDR board)
+## Radar Settings (RDDC and TVR boards)
 
-In TVR mode, the receiver's PPI opens a persistent **TCP** connection
+For both RDDC and TVR, the receiver's PPI opens a persistent **TCP** connection
 to the board at `cfg.board.host` on `cfg.board.port` (default **5000**).
 The board or simulator (`radar_live_sim`, `radar_stream_send`,
 `run_radar_sim` or `replay_ddc_udp`) is the TCP server.
@@ -491,7 +491,7 @@ The client reconnects on retry. The board returns a 44-byte ASCII reply
 to each 16-byte ASCII request on the same connection, so no separate
 reply port is needed. The fixed lengths define the message boundaries.
 Neither side appends a terminator. Both tolerate CR, LF and NUL between
-messages. The IQ and IF data use UDP port 7121 by default. See
+messages. The default UDP data ports are 50000 for RDDC and 7121 for TVR. See
 [Board commands](../README.md#board-commands) for examples.
 
 TVR controls include Radar Mode (0 dual, 1 single), zero-based Code and
@@ -505,9 +505,7 @@ Auxiliary, Operation Mode, F1 and F2 with Apply, Reset defaults for this mode
 / for all modes, Export / Import settings (MAT-file), and the status. Each
 Auxiliary dropdown lists the options shared by J1, J2 and J3 and applies the
 selection to all three. It shows *Mixed* when their settings differ. A
-dedicated thread (`board_control.c`) sends each RDDC command over UDP to
-`cfg.board.host` on `cfg.board.port` (default 5000). The simulator replies
-to `cfg.board.pcHost` on `cfg.board.replyPort` (default 5100). The thread
+dedicated thread (`board_control.c`) exchanges commands over TCP,
 reads each change back and keeps the confirmed settings of every mode
 until the program ends. A new radar mode, phase code, stagger
 pattern, RPM, F1 or F2 confirmed by the board gives a new receiver
@@ -1061,8 +1059,8 @@ radar_stream_send stream.rec --port 50001 --loops 10
 | `--timing-csv FILE` | | scheduled and real send time and delay of every PRI |
 | `--quiet` | | only the summary |
 | `--format rddc\|vbdr` | `cfg.udp.format` | TVR VBDR sends one complex IQ channel and one real IF channel. |
-| `--board-port N` | 5000 | TCP listen port for TVR commands. Set it to the receiver's configured board port. |
-| `--no-board` | | disable the TVR TCP server |
+| `--board-port N` | `cfg.board.port` (5000) for RDDC, 5000 for TVR | TCP listen port for commands and replies. Match the receiver's board port. |
+| `--no-board` | | disable the TCP control server |
 
 Timing:
 * The send time of every PRI is its PRI start time from the header
@@ -1120,8 +1118,7 @@ radar_live_sim --set "cfg.sim.sectors_deg = [20 60];" --speed 0.25 --threads 2
 | `--threads N` | all cores | producer threads |
 | `--targets FILE.csv` | `cfg.scenario` | targets (as `radar_generate_ddc`) |
 | `--fidelity full\|fast` | `cfg.sim.liveFidelity` | `full`: as `radar_generate_ddc`; `fast`: the signal at the DDC rate (targets, leakage, STC, noise; no terrain clutter, no ADC clipping, the pulse not shaped by the DDC filters) |
-| `--board-port N` | `cfg.board.port` (5000) | TCP listen port for TVR commands or UDP command port for RDDC |
-| `--board-reply H:P` | `cfg.board.pcHost:replyPort` | RDDC only, UDP reply destination |
+| `--board-port N` | `cfg.board.port` (5000) | TCP listen port for RDDC or TVR commands and replies |
 | `--no-board` | | do not answer the board commands |
 | `--speed X` | 1 | send X times as fast as real time (e.g. 0.25 when the receiver runs on the same slow computer) |
 | `--max-pulses N`, `--duration S` | | stop after N PRIs / S seconds of simulated time |
@@ -1153,7 +1150,7 @@ scenario at 30 deg (11.9 km, -234 m/s) from both fidelities over VBDR.
 | `cfar` (`tests/test_cfar.c`) | the CFAR detectors of `cfar.c` (CA, GO, SO, OS) against the statistic computed directly from the training cells combined with the direct local peak test: every decision and noise estimate, for every detector with the 2-D, 1-D range and 1-D Doppler windows and tested range intervals in the middle, at both range edges (also when the whole interval lies within the cells of the shifted windows) and over all cells, with the beams of the configuration and with one beam split into range chunks over 4 threads; the noise floor median equals that of a sorted copy (400 maps: odd and even sizes, ties, zeros, a structured half; with and without a bracket from the previous median); the pruning of tens of thousands of CFAR detections (a strong target with sidelobes, 3000 strong cells) gives exactly the cells of the direct pairwise rules; the peak interpolation: a Gaussian peak gives its exact fractional Doppler bin and beam, the Doppler bin wraps at the edge of the axis, the lowest beam keeps its centre, nothing changes with the options off |
 | `cfar_1ch` | the same CFAR test with `config/radar_config_1ch.bin` |
 | `udp_input` | reassembly with shuffled, duplicate, missing and foreign datagrams; timeouts; record and replay; fuzzing; TVR packet lengths, marker, IQ and IF data, previous PRT, missing frames, wrong modes, frame counter rollover and azimuth wrap |
-| `board` (`tests/test_board.c`) | Local TCP client and TVR board simulator with split and consecutive requests, optional separators, invalid commands and reconnection. RDDC over UDP with its configured reply port. Startup readback, register changes, mode switches, settings import and export, reset and timeouts. |
+| `board` (`tests/test_board.c`) | TCP exchanges with simulated RDDC and TVR boards, including split and consecutive requests, optional separators, invalid commands and reconnection. Startup readback, register changes, mode switches, settings import and export, reset and timeouts. |
 | `live_sim_fast`, `live_sim_vbdr`, `live_sim_vbdr_single` | `radar_live_sim`: 300 PRIs with one element and the fidelity `fast`; 20 PRIs per TVR mode (dual in full simulation, single in fast simulation) |
 | `ddc_files` (`tests/test_ddc_files.c`) | MAT-file reader with files written as MATLAB writes them (data in smaller storage types, small elements, skipped char field, compressed `-v7`: with zlib, or stored blocks for the built-in inflate without zlib; with zlib the built-in inflate is checked against zlib's dynamic and fixed Huffman blocks); folder listing; the datagrams of a DDC file are accepted by `udp_input.c` and give back the same PRI; corrupted, truncated, `-v7.3` and big-endian files are refused |
 | `mfile` (`tests/test_mfile.c`) | the MATLAB subset of `radar_export_config`: function line, comments, block comments, continuation lines, matrices with spaces and unary minus, multi-line cells, `struct`, `fullfile`/`fileparts`/`mfilename`, precedence (`-2^2`), indexing, functions, `--set` statements, unevaluated MATLAB functions, subfunctions; function files with input arguments (in the caller's folder), `feval`, `sprintf`, a function file with an `if` block unevaluated, too many input arguments; errors with the line |

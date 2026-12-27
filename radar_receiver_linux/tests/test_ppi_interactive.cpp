@@ -864,11 +864,11 @@ int main(int argc, char **argv)
         /* Different legacy values on the three auxiliary channels of each group. */
         const uint8_t stc[4] = { 3, 2, 1, 3 }, gain[4] = { 4, 1, 2, 4 };
         for (int k = 0; k < 4; k++) { regs[0x29 + k] = stc[k]; regs[0x2d + k] = gain[k]; }
-        BoardSim *sim = board_sim_open(50231, "127.0.0.1", 50232, regs, 0, err, sizeof err);
+        BoardSim *sim = board_sim_open(50231, 0, regs, 0, err, sizeof err);
         BoardInfo bi;
-        const char *sets[3] = { "cfg.board.host = '127.0.0.1';", "cfg.board.port = 50231;", "cfg.board.replyPort = 50232;" };
-        const int okInfo = board_info_load(RADAR_SOURCE_DIR "/../radar_config.m", sets, 3, &bi, err, sizeof err) == 0;
-        check(sim && okInfo, "Radar Settings: the simulated board and the modes of radar_config.m");
+        const char *sets[2] = { "cfg.board.host = '127.0.0.1';", "cfg.board.port = 50231;" };
+        const int okInfo = board_info_load(RADAR_SOURCE_DIR "/../radar_config.m", sets, 2, &bi, err, sizeof err) == 0;
+        check(sim && okInfo && !bi.tvr, "Radar Settings: the simulated RDDC board and the modes of radar_config.m");
         if (sim && okInfo) {
             for (int i = 0; i < bi.nModes; i++) if (bi.modes[i].mode == 0) {
                 bi.modes[i].stcOptions[2] = 2;          /* the shared choice must fit J2 for STC, J1 for gain */

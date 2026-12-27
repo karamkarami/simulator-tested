@@ -1,6 +1,6 @@
 /*
  * board_control.c - the Radar Settings of the PPI (tab Controls): a thread of its own sends the
- * settings to the VBDR board and reads them back (board_link.c), keeps the confirmed settings of
+ * settings to the board over TCP and reads them back (board_link.c), keeps the confirmed settings of
  * every mode while the program runs, and builds the receiver configuration of a new mode, phase
  * code, stagger pair, rotation speed or carrier (radar_settings.c) for the worker.
  *
@@ -8,7 +8,7 @@
  * the written value. Only confirmed settings are kept for a mode; a mode chosen again gets its
  * kept settings (or the defaults of its mode file) sent again. The rotation speed goes to the
  * RDDC simulator only with cfg.board.sendRpm. TVR has no RPM, STC or gain registers.
- * README "VBDR stream and board control".
+ * README "Board commands".
  */
 #if defined(_WIN32)
 #  ifndef _CRT_SECURE_NO_WARNINGS
@@ -597,8 +597,7 @@ BoardControl *board_control_start(const BoardInfo *bi, int mode, const ModeSetti
     BoardControl *bc = calloc(1, sizeof *bc);
     if (!bc) { snprintf(err, errLen, "out of memory"); return NULL; }
     bc->bi = *bi;
-    bc->link = bi->tvr ? board_link_open_tcp(bi->host, bi->port, err, errLen)
-                       : board_link_open(bi->host, bi->port, bi->replyPort, err, errLen);
+    bc->link = board_link_open_tcp(bi->host, bi->port, err, errLen);
     if (!bc->link) { free(bc); return NULL; }
     mutex_init(&bc->mu);
     cond_init(&bc->cv);

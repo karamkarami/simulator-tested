@@ -7,7 +7,7 @@
  *     --port N               UDP port of the DDC stream (RDDC 50000, TVR VBDR 7121)
  *     --format rddc|vbdr     packet format of the DDC stream (default: of the configuration,
  *                            cfg.udp.format): 'rddc' or 'vbdr' (the VBDR board, README)
- *   Radar Settings of the PPI (tab Controls; the VBDR board, README "VBDR stream and board control"):
+ *   Radar Settings of the PPI (tab Controls; RDDC and TVR, README "Board commands"):
  *     --config-m FILE        radar_config.m of the modes (default ../radar_config.m of this project):
  *                            the settings of every mode and the configuration of a new mode
  *     --config-set STMT      a MATLAB assignment run after it (repeatable, as radar_export_config --set;
@@ -639,11 +639,8 @@ static void start_board(App *app)
     app->board = board_control_start(bi, app->cfg.radarMode, &cur, err, sizeof err);
     if (!app->board) fprintf(stderr, "Radar Settings off: %s\n", err);
     else {
-        if (bi->tvr)
-            fprintf(stderr, "Radar Settings: TVR board TCP %s:%d, %s\n", bi->host, bi->port, mPath);
-        else
-            fprintf(stderr, "Radar Settings: board %s:%d, answers on UDP port %d, %d mode(s) of %s\n", bi->host, bi->port,
-                    bi->replyPort, bi->nModes, mPath);
+        fprintf(stderr, "Radar Settings: %s board TCP %s:%d, %s\n", bi->tvr ? "TVR" : "RDDC",
+                bi->host, bi->port, mPath);
         board_control_request(app->board, BOARD_REQ_CHECK, 0, 0, NULL);
     }
     free(bi);

@@ -55,7 +55,8 @@ timingOk = false;
 pri = mean(res.sys.pri);
 expected = (numel(files) - 1) * pri;
 for attempt = 1:3
-    stats = replay_ddc_udp(cfg.io.ddcFolder, 'host', '127.0.0.1', 'port', port, 'catchUp', true, 'verbose', false);
+    stats = replay_ddc_udp(cfg.io.ddcFolder, 'host', '127.0.0.1', 'port', port, ...
+                           'format', "rddc", 'catchUp', true, 'verbose', false);
     for k = 1:numel(files)
         [hdr, I, Q] = udp_receive_pulse(rx);
         d = load(fullfile(cfg.io.ddcFolder, files(k).name));

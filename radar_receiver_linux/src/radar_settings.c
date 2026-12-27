@@ -166,6 +166,10 @@ int board_info_load(const char *mPath, const char *const *sets, int nSets, Board
     double av[8];
     int nAv = list_of(cfg, "modes.available", av, 8);
     bi->activeMode = (int)num_or(cfg, "modes.active", 0);
+    /* Save applied overrides before reloading the mode files for reset defaults. */
+    ModeInfo active;
+    mode_info(cfg, bi->activeMode, &active);
+    bi->initial = active.defaults;
     if (nAv == 0) { av[0] = bi->activeMode; nAv = 1; }
     bi->fcMin_MHz = (int)lround(num_or(cfg, "fcMin_Hz", 150e6) / 1e6);
     bi->fcMax_MHz = (int)lround(num_or(cfg, "fcMax_Hz", 200e6) / 1e6);
@@ -176,7 +180,6 @@ int board_info_load(const char *mPath, const char *const *sets, int nSets, Board
     const MValue *h = mvalue_get(cfg, "board.host");
     snprintf(bi->host, sizeof bi->host, "%s", h && h->type == MV_STR && h->str ? h->str : "127.0.0.1");
     bi->port = (int)num_or(cfg, "board.port", 5000);
-    bi->replyPort = (int)num_or(cfg, "board.replyPort", 5100);
     bi->timeout_s = num_or(cfg, "board.timeout_s", 0.5);
     bi->retries = (int)num_or(cfg, "board.retries", 1);
     mvalue_free(cfg);
@@ -198,6 +201,28 @@ const ModeInfo *board_mode_info(const BoardInfo *bi, int mode)
     for (int i = 0; bi && i < bi->nModes; i++)
         if (bi->modes[i].mode == mode) return &bi->modes[i];
     return NULL;
+}
+
+void board_initial_registers(const BoardInfo *bi, const ModeSettings *settings, uint8_t regs[256])
+{
+    memset(regs, 0, 256);
+    regs[0x00] = (uint8_t)bi->activeMode;
+    regs[0x28] = (uint8_t)bi->operationMode;
+    if (bi->tvr) {
+        regs[0x01] = (uint8_t)(settings->code > 0 ? settings->code - 1 : 0);
+        regs[0x02] = (uint8_t)((settings->f1_MHz ? settings->f1_MHz : settings->f2_MHz) - 150);
+        regs[0x05] = (uint8_t)(settings->stagger > 0 ? settings->stagger - 1 : 0);
+        return;
+    }
+    regs[0x01] = (uint8_t)settings->code;
+    regs[0x02] = (uint8_t)(settings->f1_MHz ? settings->f1_MHz - bi->fcMin_MHz : 0);
+    regs[0x03] = (uint8_t)(settings->f2_MHz ? settings->f2_MHz - bi->fcMin_MHz : 0);
+    regs[0x05] = (uint8_t)settings->stagger;
+    for (int i = 0; i < 4; i++) {
+        regs[0x29 + i] = (uint8_t)settings->stc[i];
+        regs[0x2D + i] = (uint8_t)settings->gain[i];
+    }
+    regs[0x32] = (uint8_t)lround(settings->rpm);
 }
 
 int board_settings_valid(const BoardInfo *bi, int mode, const ModeSettings *s, char *err, size_t errLen)

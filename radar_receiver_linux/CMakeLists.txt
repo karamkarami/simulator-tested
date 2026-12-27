@@ -191,9 +191,9 @@ endif()
 
 # Sends the DDC files (ddc_<n>.mat) or a recorded stream (--record) over UDP
 # with the real PRI timing
-add_executable(radar_stream_send tools/stream_send.c tools/mfile.c)
+add_executable(radar_stream_send tools/stream_send.c)
 target_compile_definitions(radar_stream_send PRIVATE RADAR_SOURCE_DIR="${CMAKE_CURRENT_SOURCE_DIR}")
-target_link_libraries(radar_stream_send PRIVATE radar_core radar_ddc_files)
+target_link_libraries(radar_stream_send PRIVATE radar_board)
 
 # The receiver configuration from radar_config.m without MATLAB (the same file as
 # export_receiver_config.m): a run configuration "radar_export_config" in CLion.

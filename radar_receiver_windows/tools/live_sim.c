@@ -7,7 +7,7 @@
  *
  *   radar_live_sim [--config-m FILE] [--set STATEMENT]... [--host H] [--port N]
  *                  [--format rddc|vbdr] [--payload BYTES] [--threads N] [--targets FILE.csv]
- *                  [--fidelity full|fast] [--board-port N] [--board-reply HOST:PORT] [--no-board]
+ *                  [--fidelity full|fast] [--board-port N] [--no-board]
  *                  [--max-pulses N] [--duration S] [--speed X] [--quiet]
  *     --config-m, --set, --targets, --threads   as radar_generate_ddc
  *     --host, --port     the receiver (default cfg.udp.host, cfg.udp.port or cfg.udp.vbdr.port)
@@ -16,9 +16,7 @@
  *     --fidelity         'full' (as radar_generate_ddc) or 'fast': the signal at the DDC rate (targets,
  *                        leakage, jammers, STC and noise, no terrain clutter, no ADC clipping; the gains of the
  *                        ADC and DDC are measured once): much less computation (default cfg.sim.liveFidelity)
- *     --board-port N     control server (default cfg.board.port). TVR uses a persistent TCP
- *                        connection for commands and replies. RDDC uses UDP.
- *     --board-reply H:P  RDDC UDP reply destination (default cfg.board.pcHost:cfg.board.replyPort)
+ *     --board-port N     TCP port for RDDC or TVR commands and replies (default cfg.board.port)
  *     --no-board         disable the control server
  *     --max-pulses N     stop after N PRIs (also those outside the sectors); --duration S: after S
  *                        seconds of simulated time (default: until Ctrl+C)
@@ -35,7 +33,7 @@
  * mode; cfg.sim.sectors_deg: only the PRIs in the sectors are simulated and sent, the time and
  * the azimuth advance outside them too. The targets move on (cfg.scenario or --targets).
  *
- * Board commands (as the board, README "VBDR stream and board control"): every command is printed
+ * Board commands (as the board, README "Board commands"): every command is printed
  * and answered; the registers start with the settings of the simulation. A write of the radar mode,
  * the phase code, RF (RDDC: F1, F2), the stagger pattern or (RDDC: cfg.board.sendRpm) the rotation speed changes the
  * simulation (when no further command came for 0.3 s): the configuration of the new settings is
@@ -660,30 +658,10 @@ static void settings_of_registers(const Live *L, const BoardSim *b, int *mode, M
     *set = s;
 }
 
-static void live_registers(const Live *L, uint8_t *regs)
-{
-    memset(regs, 0, 256);
-    const ModeInfo *m = board_mode_info(&L->bi, L->mode);
-    regs[0x00] = (uint8_t)L->mode;
-    regs[0x28] = (uint8_t)L->bi.operationMode;
-    if (L->bi.tvr) {
-        regs[0x01] = (uint8_t)(L->set.code > 0 ? L->set.code - 1 : 0);
-        regs[0x02] = (uint8_t)((L->set.f1_MHz ? L->set.f1_MHz : L->set.f2_MHz) - 150);
-        regs[0x05] = (uint8_t)(L->set.stagger > 0 ? L->set.stagger - 1 : 0);
-        return;
-    }
-    regs[0x01] = (uint8_t)L->set.code;
-    regs[0x02] = (uint8_t)(m && m->enable[0] ? L->set.f1_MHz - L->bi.fcMin_MHz : 0);
-    regs[0x03] = (uint8_t)(m && m->enable[1] ? L->set.f2_MHz - L->bi.fcMin_MHz : 0);
-    regs[0x05] = (uint8_t)L->set.stagger;
-    for (int i = 0; i < 4; i++) { regs[0x29 + i] = (uint8_t)L->set.stc[i]; regs[0x2D + i] = (uint8_t)L->set.gain[i]; }
-    regs[0x32] = (uint8_t)lround(L->set.rpm);
-}
-
 typedef struct {
-    const char *host, *format, *fidelity, *boardReply;
-    int port, payload, boardPort, replyPort;
-    char hostBuf[128], replyHost[128];
+    const char *host, *format, *fidelity;
+    int port, payload, boardPort;
+    char hostBuf[128];
     int vbdr, fast;
 } LiveOpts;
 
@@ -720,13 +698,6 @@ static int live_defaults(const char *mPath, const char *const *sets, int nSets, 
         o->payload = (int)payload;
     }
     if (!o->boardPort) o->boardPort = (int)num_or("board.port", 5000);
-    o->replyPort = (int)num_or("board.replyPort", 5100);
-    snprintf(o->replyHost, sizeof o->replyHost, "%s", str_or("board.pcHost", "127.0.0.1"));
-    if (o->boardReply) {
-        snprintf(o->replyHost, sizeof o->replyHost, "%s", o->boardReply);
-        char *colon = strrchr(o->replyHost, ':');
-        if (colon) { *colon = 0; o->replyPort = atoi(colon + 1); }
-    }
     mvalue_free(c0);
     g_cfg = NULL;
     return 0;
@@ -736,7 +707,7 @@ static void live_usage(void)
 {
     puts("usage: radar_live_sim [--config-m FILE] [--set STATEMENT]... [--host H] [--port N] [--format rddc|vbdr]\n"
          "                      [--payload BYTES] [--threads N] [--targets FILE.csv] [--fidelity full|fast]\n"
-         "                      [--board-port N] [--board-reply HOST:PORT] [--no-board] [--max-pulses N]\n"
+         "                      [--board-port N] [--no-board] [--max-pulses N]\n"
          "                      [--duration S] [--speed X] [--quiet]\n"
          "  Simulates the PRIs of radar_config.m (as radar_generate_ddc) and sends every one to the receiver at\n"
          "  its PRI time, until Ctrl+C; answers the board commands of the receiver and changes the mode and its\n"
@@ -747,7 +718,7 @@ int main(int argc, char **argv)
 {
     const char *mPath = RADAR_SOURCE_DIR "/../radar_config.m";
     const char **sets = calloc((size_t)argc + 1, sizeof(char *));
-    const char *host = NULL, *format = NULL, *fidelity = NULL, *boardReply = NULL, *targetsCsv = NULL;
+    const char *host = NULL, *format = NULL, *fidelity = NULL, *targetsCsv = NULL;
     int port = 0, payload = 0, nThreads = 0, boardPort = 0, noBoard = 0, nSets = 0;
     long maxPulses = 0;
     double duration = 0, speed = 1;
@@ -762,8 +733,11 @@ int main(int argc, char **argv)
         else if (!strcmp(a, "--threads") && v) { nThreads = atoi(v); i++; }
         else if (!strcmp(a, "--targets") && v) { targetsCsv = v; i++; }
         else if (!strcmp(a, "--fidelity") && v) { fidelity = v; i++; }
-        else if (!strcmp(a, "--board-port") && v) { boardPort = atoi(v); i++; }
-        else if (!strcmp(a, "--board-reply") && v) { boardReply = v; i++; }
+        else if (!strcmp(a, "--board-port") && v) {
+            boardPort = atoi(v);
+            if (boardPort < 1 || boardPort > 65535) { fprintf(stderr, "--board-port must be 1 ... 65535\n"); return 2; }
+            i++;
+        }
         else if (!strcmp(a, "--no-board")) noBoard = 1;
         else if (!strcmp(a, "--max-pulses") && v) { maxPulses = atol(v); i++; }
         else if (!strcmp(a, "--duration") && v) { duration = atof(v); i++; }
@@ -784,7 +758,7 @@ int main(int argc, char **argv)
         return 1;
     }
     L.haveBi = 1;
-    LiveOpts o = { host, format, fidelity, boardReply, port, payload, boardPort, 0, "", "", 0, 0 };
+    LiveOpts o = { host, format, fidelity, port, payload, boardPort, "", 0, 0 };
     if (live_defaults(mPath, sets, nSets, &o) != 0) return 2;
     if (!(speed > 0)) { fprintf(stderr, "--speed must be positive\n"); return 2; }
     const int vbdr = o.vbdr;
@@ -793,10 +767,8 @@ int main(int argc, char **argv)
     port = o.port;
     payload = o.payload;
     boardPort = o.boardPort;
-    const int replyPort = o.replyPort;
-    char hostBuf[128], replyHost[128];
+    char hostBuf[128];
     snprintf(hostBuf, sizeof hostBuf, "%s", o.hostBuf);
-    snprintf(replyHost, sizeof replyHost, "%s", o.replyHost);
     (void)&warn;
     (void)&now_s;
 
@@ -804,7 +776,7 @@ int main(int argc, char **argv)
     L.mode = L.bi.activeMode;
     const ModeInfo *m0 = board_mode_info(&L.bi, L.mode);
     if (!m0) { fprintf(stderr, "radar_live_sim: mode %d is not in cfg.modes.available\n", L.mode); return 1; }
-    L.set = m0->defaults;
+    L.set = L.bi.initial;
     if (!g_quiet) printf("Reading %s\n", mPath);
     if (live_build(&L, L.mode, NULL, 1) != 0) return 1;
     L.nextPulse = 1;
@@ -831,8 +803,8 @@ int main(int argc, char **argv)
     BoardSim *board = NULL;
     if (!noBoard) {
         uint8_t regs[256];
-        live_registers(&L, regs);
-        board = board_sim_open(boardPort, vbdr ? NULL : replyHost, replyPort, regs, 1, err, sizeof err);
+        board_initial_registers(&L.bi, &L.set, regs);
+        board = board_sim_open(boardPort, vbdr, regs, 1, err, sizeof err);
         if (!board) fprintf(stderr, "warning: the board commands are not answered: %s\n", err);
     }
     if (!g_quiet) {
@@ -854,7 +826,8 @@ int main(int argc, char **argv)
     signal(SIGINT, live_on_signal);
     signal(SIGTERM, live_on_signal);
 
-    /* pre-fill: half of the ring before the clock starts */
+    /* Answer commands while filling the ring. Carry writes into the send loop. */
+    uint32_t written[8] = { 0 };
     mutex_lock(&L.mu);
     const double tFill = now_seconds();
     while (!g_liveStop && now_seconds() - tFill < 30) {
@@ -862,6 +835,11 @@ int main(int argc, char **argv)
         for (int i = 0; i < LIVE_RING; i++) n += L.ring[i].ready;
         if (n >= LIVE_RING / 2) break;
         cond_wait_ms(&L.cv, &L.mu, 50);
+        if (board) {
+            mutex_unlock(&L.mu);
+            board_sim_poll(board, 0, written);
+            mutex_lock(&L.mu);
+        }
     }
     mutex_unlock(&L.mu);
 
@@ -872,7 +850,6 @@ int main(int argc, char **argv)
     double wall0 = now_seconds() + 0.01, simT0 = -1, lateSum = 0, lastPrint = now_seconds(), lastWrite = -1;
     double lastT = 0, lastAzU = L.s.az0, lastPri = 0;
     int lastPulse = 0, dirty = 0, failed = 0;
-    uint32_t written[8] = { 0 };
     while (!g_liveStop) {
         /* the board commands; a change of the simulation when no further command comes */
         if (board) {

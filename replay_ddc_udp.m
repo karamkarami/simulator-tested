@@ -13,7 +13,8 @@ function stats = replay_ddc_udp(folder, varargin)
 %                       hdr.spectrum in separate datagrams. IQ-only files
 %                       use zeros for the missing IF signal. Each record
 %                       selects mode 0 or 1 by the number of I/Q samples.
-%     'board'    true   VBDR: answer the board commands
+%     'board'    true   answer RDDC or TVR commands on cfg.board.port (TCP)
+%                       RDDC starts with the active radar_config mode's registers
 %     'speed'    1      replay speed (2 = twice as fast, 0.5 = half as fast)
 %     'spread'   0      the datagrams of a PRI are sent evenly over this fraction
 %                       of the PRI (0 = all at the PRI start, as the simulator does;
@@ -82,7 +83,7 @@ names = cellfun(@(n) fullfile(folder, n), names, 'UniformOutput', false);
 fileMB = cumsum([files(order).bytes]) / 2^20;
 nPri = numel(names);
 
-opt.format = lower(opt.format);
+opt.format = lower(char(opt.format));                % normalize MATLAB string scalars for board setup
 if ~any(strcmp(opt.format, {'rddc', 'vbdr'})), error('replay_ddc_udp: ''format'' must be ''rddc'' or ''vbdr'''); end
 vbdr = [];
 modes = [];
@@ -104,9 +105,12 @@ end
 u = udp_sender_open(struct('host', opt.host, 'port', opt.port, 'payloadBytes', opt.payloadBytes, ...
                            'format', opt.format), vbdr);
 closer = onCleanup(@() udp_sender_close(u));         % also on Ctrl+C or error
-board = [];                                          % VBDR: answer the board commands
-if ~isempty(vbdr) && opt.board
-    board = board_sim_open(cfg, struct('vbdr', vbdr), opt.verbose);
+board = [];
+if opt.board
+    cfg.udp.format = opt.format;
+    sys = [];                                        % RDDC uses radar_config defaults
+    if ~isempty(vbdr), sys = struct('vbdr', vbdr); end
+    board = board_sim_open(cfg, sys, opt.verbose);
     closeBoard = onCleanup(@() board_sim_close(board)); %#ok<NASGU>
 end
 
@@ -118,6 +122,7 @@ for k = 1:nReady
     t1 = tic;
     pri{k} = prepare_pri(names{k}, opt.payloadBytes, modes);
     prepTime = max(prepTime, toc(t1));
+    if ~isempty(board), board = board_sim_poll(board); end
 end
 if opt.verbose
     fprintf('Replaying %d PRIs from %s to %s:%d (speed %g, %d preloaded)\n', nPri, folder, opt.host, ...
@@ -162,8 +167,9 @@ for k = 1:nPri
             pri{nReady+1} = prepare_pri(names{nReady+1}, opt.payloadBytes, modes);
             nReady = nReady + 1;
             prepTime = max(0.95*prepTime, toc(clk) - t1);
+            if ~isempty(board), board = board_sim_poll(board); end
         end
-        wait_until(clk, tSend, spin_s);
+        board = wait_until(clk, tSend, spin_s, board);
         if j == 1
             sent(k) = toc(clk);
             late(k) = sent(k) - tPri;
@@ -244,9 +250,16 @@ elseif isfield(hdr, 'fc_Hz')
 end
 end
 
-function wait_until(clk, t, spin_s)
+function board = wait_until(clk, t, spin_s, board)
 % Wait until toc(clk) = t: sleep for the coarse part, busy-wait for the last spin_s.
 dt = t - toc(clk);
+% Service TCP during long sector gaps and slow playback. Keep the original
+% send deadline and leave the final spin uninterrupted.
+while ~isempty(board) && dt > spin_s + 0.02
+    pause(0.02);
+    board = board_sim_poll(board);
+    dt = t - toc(clk);
+end
 if dt > spin_s
     pause(dt - spin_s);
 end

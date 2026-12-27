@@ -1,9 +1,9 @@
 function ok = test_board()
-%TEST_BOARD  TVR control register limits and fixed-width TCP exchanges.
+%TEST_BOARD  RDDC and TVR control register limits and fixed-width TCP exchanges.
 root = fileparts(fileparts(mfilename('fullpath')));
 addpath(root, fullfile(root, 'src'));
 cfg.board.port = 0;    % let the OS choose a free TCP port
-sys.vbdr = struct('mode', 1, 'codeIndex', 3, 'rfIndex', 25, 'prtIndex', 2, 'operationMode', 0);
+sys.vbdr = struct('format', 'vbdr', 'mode', 1, 'codeIndex', 3, 'rfIndex', 25, 'prtIndex', 2, 'operationMode', 0);
 regs = board_registers(cfg, sys);
 assert(isequal(regs([1 2 3 6 41]).', [1 3 25 2 0]) && nnz(regs) == 4);
 [r, regs] = board_command('CNTL W 0x02 0x1C', regs);
@@ -76,8 +76,76 @@ assert(active.isOpen());
 clear closeBoard                                  % cleanup captured the initial b
 assert(~active.isOpen() && ~b.obj.isOpen());
 board_sim_close(b);                              % idempotent
+check_rddc();
 ok = true;
-fprintf('TVR board commands over TCP: PASS\n');
+fprintf('RDDC and TVR board commands over TCP: PASS\n');
+end
+
+function check_rddc()
+cfg = radar_config();
+cfg.modes.active = 0;
+cfg = apply_radar_mode(cfg);
+cfg.udp.format = 'rddc';
+cfg.board.port = 0;
+cfg.board.operationMode = 4;
+cfg.board.stc = [4 3 2 1];
+cfg.board.gain = [2 3 4 1];
+cfg.ant.rpm = 12;
+cfg.wave.short.fc_Hz = 165e6;
+cfg.wave.long.fc_Hz = 178e6;
+cfg.wave.short.codeIndex = 4;
+cfg.wave.long.codeIndex = 2;
+cfg.prf.mode = 'staggered';
+cfg.prf.staggerSet = 3;
+cfg.clutter.enable = false;
+cfg.console.enable = false;
+sys = setup_radar(cfg);
+regs = board_registers(cfg, sys);
+assert(isequal(regs([1 2 3 4 6 41:51]).', [0 4 15 28 3 4 4 3 2 1 2 3 4 1 0 12]));
+assert(isequal(regs, board_registers(cfg, [])));    % replay uses the same defaults
+for cmd = {'CNTL R 0x03 0x01', 'CNTL W 0x3 0x02', 'CNTL W 0x03 0x2', 'CNTL W 0x03 0x02 '}
+    [r, after] = board_command(cmd{1}, regs, 'rddc');
+    assert(isempty(r) && isequal(after, regs));
+end
+
+b = board_sim_open(cfg, sys, false);
+assert(~isempty(b), 'Could not open the simulated RDDC board');
+closeBoard = onCleanup(@() board_sim_close(b)); %#ok<NASGU>
+addr = javaObject('java.net.InetSocketAddress', '127.0.0.1', b.port);
+client = connect_client(addr);
+closeClient = onCleanup(@() client.close());
+query = 'CNTL R 0x03 0x00';
+cmd = 'CNTL W 0x03 0xFF';
+readback = [query ' Returned Value = 0x000000FF'];
+send_text(client, query(1:5));
+b = await_fragment(b, query(1:5));
+send_text(client, [query(6:end), cmd, query, 'CNTL R 0x03 0x01', ...
+                   'CNTL W 0xFF 0xFE', 'CNTL R 0xFF 0x00']);
+b = check_reply(b, client, [query ' Returned Value = 0x0000001C', ...
+                            cmd ' Returned Value = 0x00000000', readback, ...
+                            'CNTL W 0xFF 0xFE Returned Value = 0x00000000', ...
+                            'CNTL R 0xFF 0x00 Returned Value = 0x000000FE']);
+assert(b.regs(4) == 255 && b.regs(256) == 254 && b.regs(3) == 15);
+clear closeClient
+second = connect_client(addr);
+closeSecond = onCleanup(@() second.close()); %#ok<NASGU>
+send_text(second, query);
+b = check_reply(b, second, readback);
+assert(b.regs(4) == 255);
+
+% Empty selections default to the first option of the configured mode.
+cfg.wave.short.codeIndex = [];
+cfg.prf.staggerSet = [];
+cfg.ant.rpm = [];
+regs = board_registers(cfg, []);
+assert(isequal(regs([2 6 51]).', [1 1 6]));
+
+% Mode 1 disables F1 and uses LFM and a fixed PRF.
+cfg.modes.active = 1;
+cfg = apply_radar_mode(cfg);
+cfg.wave.long.fc_Hz = 182e6;
+regs = board_registers(cfg, []);
+assert(isequal(regs([1 2 3 4 6]).', [1 0 0 32 0]));
 end
 
 function ch = connect_client(addr)

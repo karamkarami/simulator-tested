@@ -1,8 +1,8 @@
 /*
- * test_board.c - the VBDR board commands and the Radar Settings (board_link.c, radar_settings.c,
+ * test_board.c - the RDDC and VBDR board commands and the Radar Settings (board_link.c, radar_settings.c,
  * board_control.c):
  *   1) the texts of the commands and answers (the slides) and their parsing
- *   2) the simulator as the board (board_sim_*) and the client (board_link_*) over localhost
+ *   2) RDDC over TCP: raw stream framing, reconnects and the client (board_link_*) over localhost
  *   3) the settings of the modes of radar_config.m (argv[1])
  *   4) the control thread with the simulated board: check at the start, a phase code, a mode
  *      change (new receiver configuration), memory of a mode, export / import, reset, and a
@@ -139,7 +139,7 @@ static int tcp_exchange(TestSocket sock, const char *data, int len, const char *
     return want == 0;
 }
 
-static void check_tcp_stream(int port)
+static void check_tcp_stream(int port, int tvr)
 {
     TestSocket sock = tcp_connect(port);
     CHECK(sock != BAD_SOCKET);
@@ -163,15 +163,30 @@ static void check_tcp_stream(int port)
     CHECK(tcp_exchange(sock, "CNTL R 0x02 0x00CNTL R 0x28 0x00", 32,
                        "CNTL R 0x02 0x00 Returned Value = 0x0000001C"
                        "CNTL R 0x28 0x00 Returned Value = 0x00000001", written));
-    /* Malformed, unsupported and out-of-range commands must be ignored.
-     * The next valid read must still work, even with optional separators. */
-    static const char batch[] = "badCNTL X 0x02 0x11CNTL W 0x03 0x01"
-                                "CNTL W 0x02 0x1 CNTL W 0x2  0x01"
-                                "CNTL W 0x02 0x33\r\nCNTL R 0x02 0x00\0CNTL R 0x00 0x00";
+    /* Both protocols require two hex digits per field. The next valid read
+     * must still work after malformed commands and optional separators. */
+    static const char batch[] = "badCNTL X 0x02 0x11CNTL W 0x02 0x1 CNTL W 0x2  0x01"
+                                "\r\nCNTL R 0x02 0x00\0CNTL R 0x00 0x00";
     CHECK(tcp_exchange(sock, batch, (int)sizeof batch - 1,
                        "CNTL R 0x02 0x00 Returned Value = 0x0000001C"
                        "CNTL R 0x00 0x00 Returned Value = 0x00000000", written));
-    CHECK(written[0] == 0 && board_sim_register(g_sim, 3) == 0);
+    CHECK(written[0] == 0 && board_sim_register(g_sim, 2) == 28);
+    if (tvr) {
+        /* No F2 register or RF above 200 MHz in TVR. */
+        CHECK(tcp_exchange(sock, "CNTL W 0x03 0x01CNTL W 0x02 0x33", 32, "", written));
+        CHECK(written[0] == 0 && board_sim_register(g_sim, 3) == 0);
+    } else {
+        /* RDDC keeps the independent F2 register and the full 8-bit map. */
+        CHECK(tcp_exchange(sock, "CNTL W 0x03 0x19CNTL R 0x03 0x00", 32,
+                           "CNTL W 0x03 0x19 Returned Value = 0x00000000"
+                           "CNTL R 0x03 0x00 Returned Value = 0x00000019", written));
+        CHECK(written[0] == (1u << 3) && board_sim_register(g_sim, 3) == 25);
+        CHECK(tcp_exchange(sock, "CNTL W 0xff 0xfFCNTL R 0xff 0x00", 32,
+                           "CNTL W 0xff 0xfF Returned Value = 0x00000000"
+                           "CNTL R 0xff 0x00 Returned Value = 0x000000FF", written));
+        CHECK(written[7] == (1u << 31) && board_sim_register(g_sim, 255) == 255);
+        memset(written, 0, sizeof written);
+    }
     CHECK(tcp_exchange(sock, "CNTL W 0", 8, "", written));
     close_socket(sock);
     board_sim_poll(g_sim, 10, NULL);
@@ -258,38 +273,35 @@ int main(int argc, char **argv)
           board_item_address(BOARD_GAIN_J3) == 0x30 && board_item_address(BOARD_RPM) == 0x32);
     CHECK(!strcmp(board_item_name(BOARD_STAGGER), "Stagger Pattern") && !strcmp(board_item_name(BOARD_STC_MAIN), "STC Main"));
 
-    /* 2) localhost */
-    const int boardPort = 50211, replyPort = 50212;
+    /* 2) RDDC over TCP */
+    const int boardPort = 50211;
     uint8_t regs[256] = { 0 };
+    regs[0x02] = 20;
     regs[0x28] = 1;
-    g_sim = board_sim_open(boardPort, "127.0.0.1", replyPort, regs, 0, err, sizeof err);
+    g_sim = board_sim_open(boardPort, 0, regs, 0, err, sizeof err);
     CHECK(g_sim != NULL);
     if (!g_sim) { printf("board_sim_open: %s\nFAIL\n", err); return 1; }
+    check_tcp_stream(boardPort, 0);
     {
-        BoardLink *l = board_link_open("127.0.0.1", boardPort, replyPort + 10, err, sizeof err);
+        BoardLink *l = board_link_open_tcp("127.0.0.1", boardPort, err, sizeof err);
         CHECK(l != NULL);
-        board_sim_close(g_sim);                       /* the answers go to replyPort: reopen for this client */
-        g_sim = board_sim_open(boardPort, "127.0.0.1", replyPort + 10, regs, 0, err, sizeof err);
-        /* the client waits in its own call: the simulated board answers from a second attempt on */
-        CHECK(board_link_exchange(l, 1, 0x2D, 3, 0.05, 0, &r) == 0);   /* nobody polled: no answer */
-        board_sim_poll(g_sim, 0, NULL);                                 /* answers the stale command */
-        uint32_t written[8] = { 0 };
-        board_sim_poll(g_sim, 0, written);
-        CHECK(board_sim_register(g_sim, 0x2D) == 3);
+        if (!l) return 1;
+        /* Withhold replies until both the original request and one retry time out. */
+        CHECK(board_link_exchange(l, 1, 0x2D, 3, 0.05, 1, &r) == 0);
+        int processed = 0;
+        for (int i = 0; i < 20 && processed < 2; i++) processed += board_sim_poll(g_sim, 10, NULL);
+        CHECK(processed == 2 && board_sim_register(g_sim, 0x2D) == 3);
         board_link_close(l);
-        board_sim_close(g_sim);
-        g_sim = board_sim_open(boardPort, "127.0.0.1", replyPort, regs, 0, err, sizeof err);
-        CHECK(g_sim != NULL);
     }
 
     /* 3) the modes of radar_config.m */
     BoardInfo bi;
-    const char *sets[3] = { "cfg.board.host = '127.0.0.1';", "cfg.board.port = 50211;", "cfg.board.replyPort = 50212;" };
-    if (board_info_load(mPath, sets, 3, &bi, err, sizeof err) != 0) {
+    const char *sets[2] = { "cfg.board.host = '127.0.0.1';", "cfg.board.port = 50211;" };
+    if (board_info_load(mPath, sets, 2, &bi, err, sizeof err) != 0) {
         printf("board_info_load: %s\nFAIL\n", err);
         return 1;
     }
-    CHECK(bi.nModes == 3 && bi.modes[0].mode == 0 && bi.modes[2].mode == 2 && bi.port == 50211);
+    CHECK(!bi.tvr && bi.nModes == 3 && bi.modes[0].mode == 0 && bi.modes[2].mode == 2 && bi.port == 50211);
     CHECK(bi.fcMin_MHz == 150 && bi.fcMax_MHz == 200 && bi.nOperationModes == 4);
     const ModeInfo *m0 = board_mode_info(&bi, 0), *m1 = board_mode_info(&bi, 1);
     CHECK(m0 && m0->nCodes == 4 && m0->defaults.code == 1 && m0->defaults.f1_MHz == 170 && m0->nRpm == 2);
@@ -302,6 +314,26 @@ int main(int argc, char **argv)
     s = m0->defaults;
     s.f1_MHz = 220;
     CHECK(!board_settings_valid(&bi, 0, &s, err, sizeof err));
+
+    /* RDDC readback at startup includes overrides, while reset uses mode defaults. */
+    {
+        BoardInfo overridden;
+        const char *args[] = {
+            "cfg.wave.short.fc_Hz=165e6; cfg.wave.long.fc_Hz=178e6; cfg.wave.short.codeIndex=4;",
+            "cfg.ant.rpm=12; cfg.board.stc=[4 3 2 1]; cfg.board.gain=[2 3 4 1]; cfg.board.operationMode=4;",
+            "cfg.prf.mode='staggered'; cfg.prf.staggerSet=3;"
+        };
+        uint8_t values[256];
+        CHECK(board_info_load(mPath, args, 3, &overridden, err, sizeof err) == 0);
+        board_initial_registers(&overridden, &overridden.initial, values);
+        CHECK(values[0] == 0 && values[1] == 4 && values[2] == 15 && values[3] == 28 && values[5] == 3);
+        CHECK(values[0x28] == 4 && values[0x29] == 4 && values[0x2F] == 4 && values[0x32] == 12);
+        CHECK(overridden.modes[0].defaults.f1_MHz == 170 && overridden.modes[0].defaults.rpm == 6);
+        const char *single[] = { "cfg.modes.active=1; cfg=apply_radar_mode(cfg);" };
+        CHECK(board_info_load(mPath, single, 1, &overridden, err, sizeof err) == 0);
+        board_initial_registers(&overridden, &overridden.initial, values);
+        CHECK(values[0] == 1 && values[1] == 0 && values[2] == 0 && values[3] == 20 && values[5] == 0);
+    }
 
     /* 4) the control thread */
     RadarConfig cfg0;
@@ -454,6 +486,12 @@ int main(int argc, char **argv)
     CHECK(st.mode == 0 && strstr(st.status, "stays in mode 0"));
     CHECK(!board_control_take_config(bc, &next, &mode, NULL));
 
+    /* The same RDDC controller reconnects after the timeouts. */
+    g_simOn = 1;
+    board_control_request(bc, BOARD_REQ_SET, BOARD_GAIN_MAIN, 2, NULL);
+    wait_idle(bc, &st);
+    CHECK(st.level == 0 && st.cur.gain[0] == 2 && board_sim_register(g_sim, 0x2D) == 2);
+
     int nNotes = 0;
     while (board_control_take_note(bc, text, sizeof text)) nNotes++;
     CHECK(nNotes >= 6);
@@ -462,12 +500,11 @@ int main(int argc, char **argv)
     radar_config_free(&cfg0);
 
     /* 5) TVR replies over the same TCP connection and only uses five registers. */
-    g_simOn = 1;
-    regs[0x02] = 20;
-    g_sim = board_sim_open(boardPort, NULL, 0, regs, 0, err, sizeof err);
+    bi.port = 50212;
+    g_sim = board_sim_open(bi.port, 1, regs, 0, err, sizeof err);
     CHECK(g_sim != NULL);
     if (!g_sim) return 1;
-    BoardLink *invalidLink = board_link_open_tcp("127.0.0.1", boardPort, err, sizeof err);
+    BoardLink *invalidLink = board_link_open_tcp("127.0.0.1", bi.port, err, sizeof err);
     CHECK(invalidLink != NULL);
     if (!invalidLink) return 1;
     /* No simulator poll during an exchange: timeout closes that connection.
@@ -478,7 +515,7 @@ int main(int argc, char **argv)
     board_link_close(invalidLink);
     board_sim_poll(g_sim, 10, NULL);
     CHECK(board_sim_register(g_sim, 0x03) == 0 && board_sim_register(g_sim, 0x02) == 20);
-    check_tcp_stream(boardPort);
+    check_tcp_stream(bi.port, 1);
     bi.tvr = 1;    /* same override as --format vbdr */
     bi.sendRpm = 1;
     CHECK(!board_mode_info(&bi, 2));

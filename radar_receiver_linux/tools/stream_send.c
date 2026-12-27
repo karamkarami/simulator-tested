@@ -37,7 +37,7 @@
  * --format vbdr: TVR frames on UDP port 7121 (RDDC: 50000). DDC files use
  * the first I/Q channel and hdr.spectrum (zeros when absent). A recorded
  * TVR frame uses the next frame's previous PRT for its playback interval.
- * The TVR control server listens on TCP port 5000 (--board-port N) unless
+ * Both formats use TCP for control (default port 5000, --board-port N) unless
  * --no-board is set. Commands and replies share one persistent connection.
  */
 #if defined(_WIN32)
@@ -506,7 +506,7 @@ static void usage(void)
 int main(int argc, char **argv)
 {
     const char *path = NULL, *host = "127.0.0.1", *timingCsv = NULL, *format = NULL;
-    int boardPort = 5000, noBoard = 0, vbdrPort = VBDR_PORT;
+    int boardPort = 0, noBoard = 0, vbdrPort = VBDR_PORT;
     int port = 0, loops = 1, payload = 1400, queue = 256, keepGaps = 1, catchUp = 0, quiet = 0;
     double speed = 1.0, spread = 0.0;
     for (int i = 1; i < argc; i++) {
@@ -523,7 +523,10 @@ int main(int argc, char **argv)
         else if (!strcmp(a, "--catch-up")) catchUp = 1;
         else if (!strcmp(a, "--quiet")) quiet = 1;
         else if (!strcmp(a, "--format") && i + 1 < argc) format = argv[++i];
-        else if (!strcmp(a, "--board-port") && i + 1 < argc) boardPort = atoi(argv[++i]);
+        else if (!strcmp(a, "--board-port") && i + 1 < argc) {
+            boardPort = atoi(argv[++i]);
+            if (boardPort < 1 || boardPort > 65535) { fprintf(stderr, "--board-port must be 1 ... 65535\n"); return 2; }
+        }
         else if (!strcmp(a, "--no-board")) noBoard = 1;
         else if (a[0] != '-' && !path) path = a;
         else { usage(); return 2; }
@@ -573,7 +576,7 @@ int main(int argc, char **argv)
         return 1;
     }
     src.vbdr = vbdr;
-    BoardSim *board = NULL;                          /* VBDR: answer the board commands */
+    BoardSim *board = NULL;                          /* answer commands during replay */
 #ifdef _WIN32
     WSADATA wsa;
     WSAStartup(MAKEWORD(2, 2), &wsa);
@@ -611,18 +614,29 @@ int main(int argc, char **argv)
         fprintf(stderr, "%s\n", rd.err);
         return 1;
     }
-    if (vbdr && !noBoard && rd.count) {
-        /* Start the register image from the first datagram even when the
-         * recording begins with the real IF channel. */
-        const unsigned char *d = rd.slots[0].data;
-        const int n = vbdr_get16(d + 12);
+    if (!noBoard && rd.count) {
         uint8_t regs[256] = { 0 };
-        regs[0] = (uint8_t)(n == VBDR_SINGLE_IQ || n == VBDR_SINGLE_IF);
-        regs[1] = (uint8_t)vbdr_get16(d + 32);
-        regs[2] = (uint8_t)vbdr_get16(d + 34);
-        regs[5] = (uint8_t)rd.slots[0].prtIndex;
-        regs[0x28] = 1;
-        board = board_sim_open(boardPort, NULL, 0, regs, 1, err, sizeof err);
+        if (vbdr) {
+            /* The first datagram may contain real IF instead of I/Q. */
+            const unsigned char *d = rd.slots[0].data;
+            const int n = vbdr_get16(d + 12);
+            regs[0] = (uint8_t)(n == VBDR_SINGLE_IQ || n == VBDR_SINGLE_IF);
+            regs[1] = (uint8_t)vbdr_get16(d + 32);
+            regs[2] = (uint8_t)vbdr_get16(d + 34);
+            regs[5] = (uint8_t)rd.slots[0].prtIndex;
+            regs[0x28] = 1;
+        } else {
+            /* RDDC recordings carry no register bank. Writes affect readback only. */
+            BoardInfo bi;
+            if (board_info_load(RADAR_SOURCE_DIR "/../radar_config.m", NULL, 0, &bi, err, sizeof err) == 0) {
+                bi.tvr = 0;
+                board_initial_registers(&bi, &bi.initial, regs);
+                if (!boardPort) boardPort = bi.port;
+            } else {
+                fprintf(stderr, "warning: starting with zeroed RDDC registers: %s\n", err);
+            }
+        }
+        board = board_sim_open(boardPort ? boardPort : 5000, vbdr, regs, 1, err, sizeof err);
         if (!board) fprintf(stderr, "warning: the board commands are not answered: %s\n", err);
     }
     if (!quiet)
@@ -653,15 +667,18 @@ int main(int argc, char **argv)
         const double dtPkt = speed > 0 && p->nPkt > 0 ? spread * p->pri_s / speed / p->nPkt : 0;
 
         size_t off = 0;
-        double tSent = 0;
+        double tSent = 0, nextBoardPoll = tPri;
         for (int j = 0; j < p->nPkt; off += p->len[j++]) {
-            if (board && j == 0) {                     /* the board commands in the idle time */
+            const double sendAt = tPri + j * dtPkt;
+            /* Poll once per PRI and during long gaps between spread packets. */
+            if (board && sendAt >= nextBoardPoll) {
                 double left;
                 board_sim_poll(board, 0, NULL);
-                while (speed > 0 && (left = tPri - now_seconds()) > 5e-3)
+                nextBoardPoll = sendAt + 0.02;
+                while (speed > 0 && (left = sendAt - now_seconds()) > 5e-3)
                     board_sim_poll(board, (int)((left - 4e-3) * 1e3 < 50 ? (left - 4e-3) * 1e3 : 50), NULL);
             }
-            if (speed > 0) wait_until(tPri + j * dtPkt);
+            if (speed > 0) wait_until(sendAt);
             if (j == 0) {
                 tSent = now_seconds();
                 if (speed <= 0) tPri = tSent;

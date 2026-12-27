@@ -305,18 +305,16 @@ cfg.udp.payloadBytes = 1400;         % 'rddc': DDC data bytes per datagram (int1
                                      % Ethernet MTU; use up to 65400 with jumbo frames / localhost)
 
 %% Board control
-% TVR (VBDR) uses a persistent TCP connection. The PPI is the client. The board,
+% RDDC and TVR (VBDR) use a persistent TCP connection. The PPI is the client. The board,
 % radar_live_sim, radar_stream_send, run_radar_sim or replay_ddc_udp is the server.
 % A 16-byte ASCII command such as "CNTL R 0x02 0x00" gets a 44-byte reply
 % "CNTL R 0x02 0x00 Returned Value = 0x0000001C" on the same connection.
 % Neither side adds a terminator. CR, LF and NUL between messages are tolerated.
-% RDDC uses UDP commands and replies. See "Board commands" in the README.
+% See "Board commands" in the README for the two register maps.
 cfg.board.host      = '127.0.0.1';   % board address for the PPI (hardware 192.168.100.17)
-cfg.board.port      = 5000;          % command port (TCP for TVR, UDP for RDDC)
-cfg.board.pcHost    = '127.0.0.1';   % RDDC only, UDP reply destination (receiver PC)
-cfg.board.replyPort = 5100;          % RDDC only, UDP reply port on the receiver PC
+cfg.board.port      = 5000;          % TCP command and reply port
 cfg.board.timeout_s = 0.5;           % wait for a reply [s]
-cfg.board.retries   = 1;             % additional attempts, reconnecting for TVR
+cfg.board.retries   = 1;             % additional attempts, each on a new TCP connection
 cfg.board.sendRpm   = false;         % RDDC only, send PPI rotation speed to the simulator (0x32)
 cfg.board.nOperationModes = 4;       % RDDC only: 1 ... nOperationModes
 cfg.board.operationMode   = 1;       % TVR 0x28: 0 = operational, 1 = simulation
