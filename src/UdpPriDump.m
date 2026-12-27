@@ -39,8 +39,7 @@ classdef UdpPriDump < handle
                     record = sprintf('Datagram sequence=%u protocol=%s bytes=%u status=%s\n', ...
                                      obj.sequence, upper(protocol), numel(pkt), status);
                     if ~isempty(reason), record = [record 'ERROR: ' reason newline]; end
-                    record = [record describe(protocol, pkt) 'Raw bytes (hex, zero-based offsets)' ...
-                              newline hex_bytes(pkt) newline];
+                    record = [record describe(protocol, pkt) ddc_data(protocol, pkt)];
                 end
                 if isempty(id)
                     name = sprintf('unknown_%010u.txt', obj.sequence);
@@ -67,17 +66,24 @@ classdef UdpPriDump < handle
     end
 end
 
-function text = hex_bytes(pkt)
-% Format whole rows in one call, then the final partial row without padding.
-n = numel(pkt) - mod(numel(pkt), 16);
+function text = ddc_data(protocol, pkt)
+% Report complete little-endian words in arrival order, even on a bad packet.
+header = 64;
+if strcmp(protocol, 'vbdr'), header = 80; end
 text = '';
-if n
-    rows = [0:16:n-1; reshape(double(pkt(1:n)), 16, [])];
-    text = sprintf(['%08X ' repmat(' %02X', 1, 16) '\n'], rows);
+if numel(pkt) < header
+    partial = '';
+    if ~isempty(pkt), partial = sprintf(' %02X', pkt); end
+    text = ['Partial header:' partial newline];
+elseif mod(numel(pkt), 2)
+    text = sprintf('ERROR: trailing payload byte=0x%02X (incomplete int16)\n', pkt(end));
 end
-if n < numel(pkt)
-    text = [text sprintf('%08X ', n) sprintf(' %02X', pkt(n+1:end)) newline];
+lines = '';
+if numel(pkt) >= header + 2
+    words = bitor(uint16(pkt(header+1:2:end-1)), bitshift(uint16(pkt(header+2:2:end)), 8));
+    lines = sprintf('%d\n', typecast(words, 'int16'));
 end
+text = [text 'DDC data' newline lines newline];
 end
 
 function text = describe(protocol, pkt)
@@ -119,8 +125,9 @@ else
     par = double(typecast(pkt(17:80), 'uint16'));
     text = [text sprintf(['  16  prfNumber=%u\n  18  azimuthRaw=%u antennaAz_deg=%.9g\n  20  test=%u\n' ...
         '  22  marker=0x%04X\n  24  prevPrt_us=%u\n  26  test=%u %u %u\n' ...
-        '  32  codeIndex=%u\n  34  rfIndex=%u\n  36-79  reserved (see raw bytes)\n'], ...
-        par(1:2), par(2)*360/65536, par(3:10))];
+        '  32  codeIndex=%u\n  34  rfIndex=%u\n'], ...
+        par(1:2), par(2)*360/65536, par(3:10)) ...
+        '  36-79  reserved:' sprintf(' %02X', pkt(37:80)) newline];
     if w(6) == 1
         n = min(8, floor((numel(pkt)-80)/2));
         if n

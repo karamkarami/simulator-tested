@@ -5,32 +5,45 @@
 
 #include <string.h>
 
-/* Hex is the largest part of the dump. Write whole blocks of rows at once. */
-static void raw_bytes(FILE *f, const uint8_t *d, size_t len)
+static void header_bytes(FILE *f, const uint8_t *d, size_t len)
 {
-    static const char digits[] = "0123456789ABCDEF";
-    enum { ROW_BYTES = 16, ROW_CHARS = 10 + 3 * ROW_BYTES };
-    char block[64 * ROW_CHARS];
-    char *p = block;
-    fputs("Raw bytes (hex, zero-based offsets)\n", f);
-    for (size_t offset = 0; offset < len; offset += ROW_BYTES) {
-        const size_t count = len - offset < ROW_BYTES ? len - offset : ROW_BYTES;
-        for (int shift = 28; shift >= 0; shift -= 4)
-            *p++ = digits[(offset >> shift) & 15];
-        *p++ = ' ';
-        for (size_t i = 0; i < count; ++i) {
-            unsigned b = d[offset + i];
-            *p++ = ' ';
-            *p++ = digits[b >> 4];
-            *p++ = digits[b & 15];
-        }
-        *p++ = '\n';
-        if (p == block + sizeof block) {
-            if (fwrite(block, 1, sizeof block, f) != sizeof block) return;
-            p = block;
-        }
+    for (size_t i = 0; i < len; ++i) fprintf(f, " %02X", (unsigned)d[i]);
+    fputc('\n', f);
+}
+
+/* Print every complete little-endian word after the header, even for
+ * rejected packets. Batch rows to avoid a stdio call per sample. */
+static void ddc_data(FILE *f, const uint8_t *d, size_t len, size_t header)
+{
+    if (len < header) {
+        fputs("Partial header:", f);
+        header_bytes(f, d, len);
+    } else if ((len - header) % 2) {
+        fprintf(f, "ERROR: trailing payload byte=0x%02X (incomplete int16)\n", (unsigned)d[len - 1]);
     }
-    if (p != block) fwrite(block, 1, (size_t)(p - block), f);
+    fputs("DDC data\n", f);
+    char block[8192];
+    size_t used = 0;
+    for (size_t i = header; i + 1 < len; i += 2) {
+        const int value = (int16_t)vbdr_get16(d + i);
+        unsigned magnitude = (unsigned)(value < 0 ? -value : value);
+        char row[7];  /* longest line is "-32768" plus newline */
+        char *end = row + sizeof row, *p = end;
+        *--p = '\n';
+        do {
+            *--p = (char)('0' + magnitude % 10);
+            magnitude /= 10;
+        } while (magnitude);
+        if (value < 0) *--p = '-';
+        size_t n = (size_t)(end - p);
+        if (used + n > sizeof block) {
+            if (fwrite(block, 1, used, f) != used) return;
+            used = 0;
+        }
+        memcpy(block + used, p, n);
+        used += n;
+    }
+    if (used) fwrite(block, 1, used, f);
 }
 
 /* Never use a count from the wire to decide how many bytes to read. */
@@ -191,7 +204,8 @@ static void vbdr(FILE *f, const uint8_t *d, size_t len)
     fprintf(f, "  34  rfIndex=%u\n", rf);
     if (rf > 50) fprintf(f, "ERROR: rfIndex=%u expected=0..50\n", rf);
     if (len < VBDR_HEADER_BYTES) return;
-    fputs("  36-79  reserved (see raw bytes)\n", f);
+    fputs("  36-79  reserved:", f);
+    header_bytes(f, d + 36, VBDR_HEADER_BYTES - 36);
     if (sub <= 1)
         preview(f, d + VBDR_HEADER_BYTES, len - VBDR_HEADER_BYTES, 0, sub == 1);
 }
@@ -208,6 +222,6 @@ void udp_dump_format(FILE *f, int format, const uint8_t *d, size_t len,
         fprintf(f, "ERROR: truncated header: bytes=%u expected>=%u\n", (unsigned)len, header);
     if (isVbdr) vbdr(f, d, len);
     else rddc(f, d, len);
-    raw_bytes(f, d, len);
+    ddc_data(f, d, len, header);
     fputc('\n', f);
 }

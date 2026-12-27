@@ -428,8 +428,10 @@ closed and the processing times are printed.
 `output/udp_pri` under the simulator root). Run `radar_export_config` again,
 then restart `radar_receiver`. The startup message gives the new session
 directory. Live UDP and `--replay` both produce one text file per RDDC pulse
-or VBDR frame, including rejected datagrams, raw bytes and missing packet
-indices. See [file layout and examples](../README.md#inspect-received-udp-data-by-pri).
+or VBDR frame, including rejected datagrams and missing packet indices.
+Each `DDC data` section lists signed decimal `int16` payload values, one
+per line in arrival order (alternating I and Q, or real IF values).
+See [file layout and examples](../README.md#inspect-received-udp-data-by-pri).
 
 The writer runs on a separate thread. If its 32 MiB queue fills, input
 waits for the writer and the receiver prints a warning. A full disk or

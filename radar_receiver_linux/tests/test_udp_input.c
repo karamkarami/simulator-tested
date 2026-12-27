@@ -855,14 +855,42 @@ static const char *read_dump(const char *session, const char *name)
     size_t n = fread(text, 1, sizeof text - 1, f);
     text[n] = 0;
     CHECK(feof(f) && n > 0);
+    CHECK(!strstr(text, "Raw bytes") && !strstr(text, "00000000  "));
     fclose(f);
     CHECK(remove(path) == 0);
     return text;
 }
 
+/* Compare every line, including the last sample, with the original UDP
+ * payload. A blank line must follow exactly floor(len/2) decimal words. */
+static const char *check_ddc_data(const char *text, const uint8_t *payload, size_t len)
+{
+    const char *heading = "\nDDC data\n";
+    const char *p = strstr(text, heading);
+    CHECK(p != NULL);
+    if (!p) return "";
+    p += strlen(heading);
+    for (size_t i = 0; i + 1 < len; i += 2) {
+        int value = payload[i] | (payload[i + 1] << 8);
+        if (value >= 32768) value -= 65536;
+        char line[16];
+        snprintf(line, sizeof line, "%d\n", value);
+        if (strncmp(p, line, strlen(line))) {
+            printf("Wrong DDC word at payload byte %u (expected %d)\n", (unsigned)i, value);
+            CHECK(0);
+            return "";
+        }
+        p += strlen(line);
+    }
+    CHECK(*p == '\n');
+    return *p ? p + 1 : "";
+}
+
 static void test_text_capture(void)
 {
     const char *root = "udp text test/pri";
+    const uint8_t first[] = {0, 0x80, 0xff, 0x7f, 0, 0, 0xff, 0xff};
+    const uint8_t second[] = {0x34, 0x12, 0xdc, 0xfe, 1, 0, 0xab, 0x34};
     uint8_t bytes[10000];
     char dir[2][256], err[256];
     for (int v = 0; v <= 1; ++v) {
@@ -876,6 +904,7 @@ static void test_text_capture(void)
             p.nSamples = 4;
             p.perPacket = 8;
             uint32_t n = (uint32_t)make_packet(bytes, &p, 1);
+            memcpy(bytes + 64, second, sizeof second);
             put32(bytes, 0, 0);
             write_record(f, bytes, n);   /* bad magic */
             put32(bytes, 0, MAGIC);
@@ -883,8 +912,7 @@ static void test_text_capture(void)
             write_record(f, bytes, n);
             write_record(f, bytes, n);   /* duplicate */
             make_packet(bytes, &p, 0);
-            put16(bytes, 64, 0x8000);
-            put16(bytes, 66, 0x7fff);
+            memcpy(bytes + 64, first, sizeof first);
             write_record(f, bytes, n);
             put32(bytes, 4, 101);
             write_record(f, bytes, n);
@@ -902,6 +930,9 @@ static void test_text_capture(void)
             for (int mode = 0; mode <= 1; ++mode) {
                 uint32_t id = 200 + mode;
                 uint32_t n = vbdr_packet(bytes, id, mode, 1, 50, 1200);
+                bytes[36] = 0xde;
+                bytes[37] = 0xad;
+                bytes[79] = 0xef;
                 put16(bytes, 22, 0);
                 write_record(f, bytes, n);
                 put16(bytes, 22, 0x5555);
@@ -933,14 +964,25 @@ static void test_text_capture(void)
     CHECK(strcmp(dir[0], dir[1]) != 0);
     for (int v = 0; v <= 1; ++v) {
         const char *text = read_dump(dir[v], "unknown_0000000001.txt");
-        CHECK(strstr(text, "ERROR: truncated header") && strstr(text, "00000000  41 42 43"));
+        CHECK(strstr(text, "ERROR: truncated header") && strstr(text, "Partial header: 41 42 43\n"));
+        CHECK(!*check_ddc_data(text, NULL, 0));
     }
-    CHECK(strstr(read_dump(dir[0], "unknown_0000000002.txt"), "ERROR: magic=0x00000000"));
-    const char *text = read_dump(dir[0], "rddc_pri_0000000100.txt");
+    const char *text = read_dump(dir[0], "unknown_0000000002.txt");
+    CHECK(strstr(text, "ERROR: magic=0x00000000"));
+    CHECK(!*check_ddc_data(text, second, sizeof second));
+    text = read_dump(dir[0], "rddc_pri_0000000100.txt");
     CHECK(strstr(text, "ERROR: payload bytes=7") && strstr(text, "status=duplicate"));
     CHECK(strstr(text, "status=late") && strstr(text, "sequence=6 protocol=RDDC bytes=72 status=complete"));
     CHECK(strstr(text, "pulseNumber=100") && strstr(text, "[0] I=-32768 Q=32767"));
-    CHECK(strstr(text, "00000040  00 80 FF 7F"));
+    CHECK(strstr(text, "DDC data\n-32768\n32767\n0\n-1\n\n"));
+    const char *odd = strstr(text, "ERROR: trailing payload byte=0xAB (incomplete int16)");
+    const char *heading = strstr(text, "\nDDC data\n");
+    CHECK(odd && heading && odd < heading);
+    text = check_ddc_data(text, second, sizeof second - 1);   /* rejected odd length */
+    text = check_ddc_data(text, second, sizeof second);
+    text = check_ddc_data(text, second, sizeof second);       /* duplicate */
+    text = check_ddc_data(text, first, sizeof first);         /* packet 0 arrived last */
+    CHECK(!*check_ddc_data(text, first, sizeof first));       /* late */
     for (int i = 1; i <= 2; ++i) {
         text = read_dump(dir[0], i == 1 ? "rddc_pri_0000000101.txt" : "rddc_pri_0000000102.txt");
         CHECK(strstr(text, "received=1 expected=2 missing indices (zero-based): 1"));
@@ -952,7 +994,13 @@ static void test_text_capture(void)
         CHECK(strstr(text, "ERROR: marker=0x0000 expected=0x5555") && strstr(text, "status=complete"));
         CHECK(strstr(text, "status=inconsistent header") && strstr(text, "subchannel=1 (IF)"));
         CHECK(strstr(text, "[0] IF=-32768") && strstr(text, "[0] I=-32768 Q=32767"));
-        CHECK(strstr(text, m ? "00002300  " : "00001E90  "));  /* last IQ bytes */
+        CHECK(strstr(text, "  36-79  reserved: DE AD ") && strstr(text, " 00 EF\n"));
+        for (int sub = 1; sub >= 0; --sub) {  /* IF first, then interleaved I and Q */
+            uint32_t n = vbdr_packet(bytes, 200 + m, m, sub, 50, 1200);
+            text = check_ddc_data(text, bytes + 80, n - 80);  /* rejected */
+            text = check_ddc_data(text, bytes + 80, n - 80);  /* accepted */
+        }
+        CHECK(!*text);
     }
     for (int v = 0; v <= 1; ++v) CHECK(rmdir(dir[v]) == 0);
     rmdir(root);

@@ -1,5 +1,5 @@
 function ok = test_udp_dump()
-%TEST_UDP_DUMP  Loopback wire bytes and diagnostics even for ignored packets.
+%TEST_UDP_DUMP  Loopback signed DDC values and diagnostics even for ignored packets.
 root = fileparts(fileparts(mfilename('fullpath')));
 addpath(root, fullfile(root, 'src'));
 folder = tempname();
@@ -56,18 +56,25 @@ huge = p{1}; huge(25:28) = 255;
 badIndex = p{1}; badIndex(17) = 2;
 badStart = p{1}; badStart(29) = 5;
 conflict = p{1}; conflict(19) = 3;
-packets = {p{1}(1:8), p{1}(1:end-1), huge, badIndex, badStart, p{2}, p{2}, conflict, p{1}};
+packets = {p{1}(1:8), p{1}(1:64), p{1}(1:65), p{1}(1:end-1), huge, ...
+           badIndex, badStart, p{2}, p{2}, conflict, p{1}};
 udp_send_packets(tx, [{uint8([0 1 255]), foreign}, packets]);
 [h, a, b] = udp_receive_pulse(rx);
 assert(h.pulseNumber == 34 && isequal(a, I) && isequal(b, Q));
-s = check_packets(session, 'unknown_0000000001.txt', {uint8([0 1 255])});
+s = check_packets(session, 'unknown_0000000001.txt', {uint8([0 1 255])}, 64);
 expect(s, 'truncated header: bytes=3 expected>=64');
-s = check_packets(session, 'unknown_0000000002.txt', {foreign});
+s = check_packets(session, 'unknown_0000000002.txt', {foreign}, 64);
 expect(s, 'magic=0x00000000 expected=0x52444443');
-s = check_packets(session, 'rddc_pri_0000000034.txt', packets);
+s = check_packets(session, 'rddc_pri_0000000034.txt', packets, 64);
 expect(s, 'sequence=3 protocol=RDDC bytes=8 status=rejected', 'status=duplicate', ...
        'status=inconsistent header', 'status=complete', 'packetIndex=1', ...
-       '[0] I=-32768 Q=32767', '[4] I=5 Q=-5', '00000000  43 44 44 52 22 00 00 00');
+       '[0] I=-32768 Q=32767', '[4] I=5 Q=-5', sprintf('DDC data\n-32768\n32767\n-2\n2\n3\n-3\n-4\n4\n\n'));
+
+% Some socket implementations cannot deliver a zero-byte UDP datagram.
+% Exercise its formatting directly, including both exact line endings.
+rx.dump.append('rddc', [], 'rejected', uint8([]), 'empty datagram');
+s = fileread(fullfile(session, sprintf('unknown_%010u.txt', rx.dump.sequence)));
+expect(s, sprintf('Partial header:\nDDC data\n\n'));
 
 % Repeated coverage under different indices must never return padded data.
 overlap = p{2}; overlap(29) = 0;
@@ -94,7 +101,7 @@ for mode = 0:1
     x = int16((1:v.nDdc)');
     board = struct('mode', mode, 'codeIndex', 2, 'rfIndex', 22);
     q = udp_make_vbdr(hdr, x, -x, board);
-    bad = q{1}; bad(23:24) = 0;
+    bad = q{1}; bad(23:24) = 0; bad(37:80) = 212:255;
     conflict = q{1}; conflict(33) = 1;
     packets = {q{1}(1:16), q{2}, bad, q{1}(1:end-1), conflict, q{1}};
     udp_send_packets(tx, packets);
@@ -104,9 +111,10 @@ for mode = 0:1
         [h, a, b, y] = udp_receive_pulse(rx, 'vbdr');
     end
     assert(h.mode == mode && isequal(a, x) && isequal(b, -x) && isequal(y, hdr.spectrum));
-    s = check_packets(session, sprintf('vbdr_pri_%010u.txt', h.frameNumber), packets);
+    s = check_packets(session, sprintf('vbdr_pri_%010u.txt', h.frameNumber), packets, 80);
     expect(s, 'truncated header: bytes=16 expected>=80', 'subchannel=1 (IF)', '[0] IF=-1', 'marker=0x0000 expected=0x5555', ...
-           'status=inconsistent header', 'subchannel=0 (IQ)', '[0] I=1 Q=-1', 'status=complete');
+           'status=inconsistent header', 'subchannel=0 (IQ)', '[0] I=1 Q=-1', 'status=complete', ...
+           sprintf('DDC data\n-1\n-2\n'), sprintf('DDC data\n1\n-1\n2\n-2\n'));
 end
 
 % Missing packet at rollover to a new PRI, late packet, then a timeout.
@@ -142,17 +150,34 @@ assert(strcmp(id, 'udp:dump') && isempty(rx.dump.folder));
 assert(h.pulseNumber == 34 && isequal(a, I) && isequal(b, Q));
 if strcmp(rx.kind, 'java'), rx.obj.close(); end
 ok = true;
-fprintf('RDDC and VBDR PRI dumps, raw bytes, rejected packets, timeout and write failure passed\n');
+fprintf('RDDC and VBDR PRI dumps, signed DDC data, rejected packets, timeout and write failure passed\n');
 end
 
-function s = check_packets(folder, name, expected)
-% Recover all bytes from the hex rows, including a partial final line.
+function s = check_packets(folder, name, expected, header)
+% Compare the entire block, including the final empty line, for each datagram.
 s = fileread(fullfile(folder, name));
-records = regexp(s, 'Raw bytes [^\n]+\n((?:[A-F0-9]{8}  [^\n]+\n)+)', 'tokens');
-assert(numel(records) == numel(expected));
-for k = 1:numel(records)
-    hex = regexprep(records{k}{1}, '(?m)^[A-F0-9]{8}  ', '');
-    assert(isequal(uint8(sscanf(hex, '%x')).', expected{k}));
+starts = [strfind(s, 'Datagram sequence=') numel(s)+1];
+assert(numel(starts) == numel(expected)+1);
+for k = 1:numel(expected)
+    record = s(starts(k):starts(k+1)-1);
+    pkt = expected{k};
+    if numel(pkt) < header
+        expect(record, ['Partial header:' sprintf(' %02X', pkt) newline 'DDC data' newline]);
+    elseif mod(numel(pkt), 2)
+        expect(record, sprintf('ERROR: trailing payload byte=0x%02X (incomplete int16)\nDDC data\n', pkt(end)));
+    end
+    if header == 80 && numel(pkt) >= 80
+        expect(record, ['  36-79  reserved:' sprintf(' %02X', pkt(37:80)) newline]);
+    end
+    values = double(pkt(header+1:2:end-1)) + 256*double(pkt(header+2:2:end));
+    values(values >= 32768) = values(values >= 32768) - 65536;
+    pos = strfind(record, [newline 'DDC data' newline]);
+    assert(isscalar(pos));
+    if isempty(values)
+        assert(strcmp(record(pos:end), sprintf('\nDDC data\n\n')));
+    else
+        assert(strcmp(record(pos:end), [newline 'DDC data' newline sprintf('%d\n', values) newline]));
+    end
 end
 end
 

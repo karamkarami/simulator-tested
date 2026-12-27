@@ -1507,12 +1507,18 @@ goes to `unknown_<sequence>.txt`. The first four VBDR bytes give a candidate
 frame number even if validation fails.
 
 Search for `status=`, `ERROR:` and `incomplete`. Each datagram has its
-arrival sequence, byte count, readable header, up to eight signed IQ or IF
-samples and all original bytes in hexadecimal. The left column of the hex
-rows is the byte offset from the start of **that datagram**. Header field
-offsets are decimal. A missing-packet summary lists zero-based packet
-indices when an unfinished PRI is abandoned. For example, VBDR index 0
-means IQ and 1 means IF.
+arrival sequence, byte count, decoded header and a preview of up to eight
+signed IQ or IF samples. The `DDC data` section then lists the entire
+payload as signed decimal `int16` values, one per line in wire order.
+IQ alternates I, Q, I, Q across successive lines. The VBDR IF subchannel
+has one real value per sample. A blank line ends each section.
+
+The receiver skips the 64-byte RDDC or 80-byte VBDR header and decodes each
+complete pair of payload bytes as a little-endian word. A truncated header
+leaves the section empty. An unmatched trailing byte is reported separately
+above it. A missing-packet summary lists zero-based indices when an
+unfinished PRI is abandoned. VBDR index 0 means IQ and 1 means IF.
+Use `--record FILE` in the C receiver to keep the exact binary datagrams.
 
 This captures the UDP payload delivered to the application, including
 the RDDC or VBDR header and rejected packets. Ethernet, IP and UDP headers,
