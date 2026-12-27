@@ -137,6 +137,7 @@ nRead = 0;                                           % PRIs that had to be read 
 clk = tic;
 tStart = toc(clk) + 0.01;                            % send time of the first PRI
 tNextPrint = 5;
+nextPoll = 0;
 prev = [];
 for k = 1:nPri
     if k > nReady                                    % not prepared in time: read it now
@@ -160,16 +161,26 @@ for k = 1:nPri
     dtPkt = opt.spread * p.pri_s / opt.speed / nPkt; % spacing of the datagrams of this PRI
 
     for j = 1:nPkt
-        tSend = tPri + (j-1)*dtPkt;
-        % use the time until tSend to read the next files
-        while nReady < nPri && tSend - toc(clk) > prepTime + 1e-3
-            t1 = toc(clk);
-            pri{nReady+1} = prepare_pri(names{nReady+1}, opt.payloadBytes, modes);
-            nReady = nReady + 1;
-            prepTime = max(0.95*prepTime, toc(clk) - t1);
-            if ~isempty(board), board = board_sim_poll(board); end
+        % A burst has one deadline. Avoid repeating wait and control work
+        % for every fragment of an RDDC pulse with zero packet spacing.
+        if j == 1 || dtPkt > 0
+            tSend = tPri + (j-1)*dtPkt;
+            % use the time until tSend to read the next files
+            while nReady < nPri && tSend - toc(clk) > prepTime + 1e-3
+                t1 = toc(clk);
+                pri{nReady+1} = prepare_pri(names{nReady+1}, opt.payloadBytes, modes);
+                nReady = nReady + 1;
+                prepTime = max(0.95*prepTime, toc(clk) - t1);
+                if ~isempty(board), board = board_sim_poll(board); end
+            end
+            % Java NIO polling on every PRI can consume the time needed
+            % for a UDP burst. Check at 10 ms intervals and in long waits.
+            if ~isempty(board) && toc(clk) >= nextPoll
+                board = board_sim_poll(board);
+                nextPoll = toc(clk) + 0.01;
+            end
+            board = wait_until(clk, tSend, spin_s, board);
         end
-        board = wait_until(clk, tSend, spin_s, board);
         if j == 1
             sent(k) = toc(clk);
             late(k) = sent(k) - tPri;
@@ -181,7 +192,6 @@ for k = 1:nPri
         nBytes = nBytes + numel(p.packets{j});
     end
     nDatagrams = nDatagrams + nPkt;
-    if ~isempty(board), board = board_sim_poll(board); end   % even with the 1185 us PRI
 
     if opt.verbose && toc(clk) > tNextPrint
         fprintf('  PRI %d of %d (pulse %d), max delay so far %.3f ms\n', k, nPri, p.pulseNumber, 1e3*max(late(1:k)));
@@ -189,6 +199,7 @@ for k = 1:nPri
     end
 end
 runTime = toc(clk) - tStart;
+if ~isempty(board), board_sim_poll(board); end
 clear closer                                         % closes the socket
 
 stats.nPri        = nPri;
