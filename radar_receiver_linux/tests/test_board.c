@@ -243,6 +243,26 @@ static void check_channels(const int state[4], int mainItem, int j1, int j2, int
     }
 }
 
+/* The hardware index bias is absent from both the IQ payload and the
+ * zero-based receive windows. The FIR centre can round by half an ADC tick. */
+static void check_tvr_timing(const RadarConfig *cfg, int single)
+{
+    const double tol = 0.5 / 120e6 + 1e-12;
+    const PulseConfig *f1 = &cfg->pulse[PULSE_SHORT], *f2 = &cfg->pulse[PULSE_LONG];
+    CHECK(cfg->nDdc == (single ? 2144 : 1812) && cfg->fsOut_Hz == 2e6);
+    CHECK(fabs(cfg->ddcT0_s - 0.25e-6) <= tol && fabs(cfg->meanPri_s - 1185e-6) < 1e-12);
+    CHECK(f1->enable == !single && f2->enable);
+    if (!single) {
+        CHECK(f1->rxFirst == 36 && f1->rxCount == 116);
+        CHECK(f1->delay_s && fabs(f1->delay_s[0] - 18e-6) <= tol);
+    }
+    CHECK(f2->rxFirst == (single ? 152 : 486) && f2->rxCount == (single ? 1990 : 1324));
+    /* First and last complete echoes, relative to the F2 transmission. */
+    CHECK(f2->delay_s && fabs(f2->delay_s[0] - (single ? 76e-6 : 63e-6)) <= tol);
+    CHECK(f2->delay_s && f2->nRange > 0 &&
+          fabs(f2->delay_s[f2->nRange - 1] - (single ? 1000e-6 : 667e-6)) <= tol);
+}
+
 int main(int argc, char **argv)
 {
     const char *mPath = argc > 1 ? argv[1] : "../radar_config.m";
@@ -579,7 +599,8 @@ int main(int argc, char **argv)
     wait_idle(bc, &st);
     CHECK(st.level == 0 && board_sim_register(g_sim, 0x01) == 3);
     CHECK(board_control_take_config(bc, &next, &mode, NULL) && next.udpFormat == UDP_FORMAT_VBDR &&
-          next.codeIndex[0] == 4 && next.codeIndex[1] == 4 && next.nDdc == 1939);
+          next.codeIndex[0] == 4 && next.codeIndex[1] == 4);
+    check_tvr_timing(&next, 0);
     radar_config_free(&next);
     board_control_request(bc, BOARD_REQ_SET, BOARD_RF, 178, NULL);
     wait_idle(bc, &st);
@@ -592,7 +613,8 @@ int main(int argc, char **argv)
     wait_idle(bc, &st);
     CHECK(st.mode == 1 && g_commands == 8 && g_writes[0] && g_writes[1] && g_writes[2] && g_writes[5]);
     CHECK(board_sim_register(g_sim, 0x01) == 0 && board_sim_register(g_sim, 0x02) == 20);
-    CHECK(board_control_take_config(bc, &next, &mode, NULL) && mode == 1 && next.nDdc == 2221 && !next.pulse[0].enable);
+    CHECK(board_control_take_config(bc, &next, &mode, NULL) && mode == 1);
+    check_tvr_timing(&next, 1);
     radar_config_free(&next);
     board_control_request(bc, BOARD_REQ_SET, BOARD_RF, 200, NULL);
     wait_idle(bc, &st);

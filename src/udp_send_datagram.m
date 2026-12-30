@@ -3,7 +3,7 @@ function udp_send_datagram(u, packet)
 if strcmp(u.kind, 'udpport')
     write(u.obj, packet, 'uint8', u.host, u.port);
 else
-    dp = javaObject('java.net.DatagramPacket', typecast(packet, 'int8'), numel(packet), u.addr, u.port);
-    u.obj.send(dp);
+    u.datagram.setData(typecast(packet, 'int8'));
+    u.obj.send(u.datagram);
 end
 end

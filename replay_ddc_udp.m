@@ -43,11 +43,11 @@ function stats = replay_ddc_udp(folder, varargin)
 %   microseconds of its time when the computer is fast enough. Reading the
 %   files never delays a PRI: it is done only while the next datagram is not
 %   yet due. Keep in mind:
-%   * RDDC with 48 elements in mode 0 sends about 372 kB of I/Q per PRI,
-%     over 2.5 Gbit/s. Use localhost or 10 Gbit Ethernet and consider
+%   * RDDC with 48 elements in mode 0 sends about 348 kB of I/Q per PRI,
+%     about 2.35 Gbit/s. Use localhost or 10 Gbit Ethernet and consider
 %     'payloadBytes' 65400 to send only six datagrams per PRI.
 %   * TVR datagrams are fixed in size. The network must support IP
-%     fragmentation or a sufficiently large MTU (up to 8964 payload bytes).
+%     fragmentation or a sufficiently large MTU (up to 8656 UDP payload bytes).
 %   * Reading a file can take longer than one PRI; preload the files
 %     ('preloadMB') when the idle time is too short to read them.
 %   stats.late_s shows whether the timing was kept. For exact real-time

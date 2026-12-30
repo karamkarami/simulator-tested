@@ -37,6 +37,9 @@ catch
     catch
         u.obj  = javaObject('java.net.DatagramSocket');
         u.addr = javaMethod('getByName', 'java.net.InetAddress', u.host);
+        % Keep packet construction outside the timed send loop. The buffer
+        % and its length are replaced together for every IQ or IF packet.
+        u.datagram = javaObject('java.net.DatagramPacket', zeros(1, datagramSize, 'int8'), 0, u.addr, u.port);
         u.kind = 'java';
     end
 end

@@ -329,7 +329,7 @@ static int next_file(Source *s, Pri *p, char *err, size_t errLen)
     const int n = s->vbdr ? ddc_vbdr_count(s->ddc.nSamples, &bytes)
                           : ddc_datagram_count(&s->ddc, s->payload, &bytes);
     if (s->vbdr && !vbdr_ddc_ok(s->ddc.nSamples, s->ddc.ddcFs_Hz, s->ddc.ddcT0_s)) {
-        snprintf(err, errLen, "%s: TVR needs %d or %d baseband samples at 2 MHz starting at -62.75 or -42.75 us",
+        snprintf(err, errLen, "%s: TVR needs %d or %d baseband samples at 2 MHz starting at 0.25 us",
                  s->files[s->next - 1], VBDR_DUAL_IQ, VBDR_SINGLE_IQ);
         return -1;
     }

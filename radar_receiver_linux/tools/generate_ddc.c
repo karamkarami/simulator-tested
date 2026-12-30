@@ -1000,7 +1000,8 @@ static void setup(Radar *s, int vbdr)
             fail("TVR VBDR does not carry SLC elements.");
         if (!vbdr_ddc_ok(s->nDdc, s->fsOut, s->ddcT0) || s->fs != 120e6 ||
             mode != (s->nDdc == VBDR_SINGLE_IQ) || !wl->enable || ws->enable != (mode == 0))
-            fail("TVR VBDR requires mode 0 (1939 I/Q) or mode 1 (2221 I/Q), 120 MHz ADC and 2 MHz DDC.");
+            fail("TVR VBDR requires mode 0 (%d I/Q) or mode 1 (%d I/Q), 120 MHz ADC and 2 MHz DDC starting at 0.25 us.",
+                 VBDR_DUAL_IQ, VBDR_SINGLE_IQ);
         if ((ws->enable && fabs(ws->tTx) > 1e-12) || fabs(wl->tTx - (ws->enable ? 180e-6 : 0)) > 1e-12)
             fail("TVR VBDR transmission times must match the zero-delay indices.");
         if (minPri < (ws->enable ? 1075e-6 : 1175e-6) - 1e-12)

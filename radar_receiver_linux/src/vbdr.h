@@ -10,8 +10,8 @@
 enum {
     VBDR_PORT = 7121,
     VBDR_HEADER_BYTES = 80,
-    VBDR_DUAL_IQ = 1939, VBDR_DUAL_IF = 1200,
-    VBDR_SINGLE_IQ = 2221, VBDR_SINGLE_IF = 600
+    VBDR_DUAL_IQ = 1812, VBDR_DUAL_IF = 1200,
+    VBDR_SINGLE_IQ = 2144, VBDR_SINGLE_IF = 600
 };
 
 static inline int vbdr_spectrum_count(int nDdc)
@@ -19,13 +19,12 @@ static inline int vbdr_spectrum_count(int nDdc)
     return nDdc == VBDR_DUAL_IQ ? VBDR_DUAL_IF : nDdc == VBDR_SINGLE_IQ ? VBDR_SINGLE_IF : 0;
 }
 
-/* The 2 MHz DDC samples are centred half a sample after the represented
- * delay. Zero delay is sample 127/487 (dual), or 87 (single), one-based. */
+/* Board indices 127/487 (dual) and 87 (single) map to IQ offsets 0/360
+ * and 0. Both payloads start with the 2 MHz cell at the PRI trigger. */
 static inline int vbdr_ddc_ok(int nDdc, double fs, double t0)
 {
-    const double first = nDdc == VBDR_DUAL_IQ ? -62.75e-6 : -42.75e-6;
-    /* The FIR centre is rounded to the nearest 120 MHz ADC sample. */
-    return vbdr_spectrum_count(nDdc) != 0 && fs == 2e6 && fabs(t0 - first) <= 0.5 / 120e6 + 1e-12;
+    /* The first cell centre is rounded to the nearest 120 MHz ADC sample. */
+    return vbdr_spectrum_count(nDdc) != 0 && fs == 2e6 && fabs(t0 - 0.5 / fs) <= 0.5 / 120e6 + 1e-12;
 }
 
 static inline uint16_t vbdr_get16(const uint8_t *p)

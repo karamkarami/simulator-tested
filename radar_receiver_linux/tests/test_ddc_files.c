@@ -283,14 +283,15 @@ static void check_pri(const DdcPri *p, uint32_t pulse, double time_s)
 static void test_tvr(void)
 {
     size_t bytes;
-    CHECK(ddc_vbdr_count(1940, &bytes) == 0 && bytes == 0);
+    CHECK(ddc_vbdr_count(1939, &bytes) == 0 && bytes == 0);
+    CHECK(ddc_vbdr_count(2221, &bytes) == 0 && bytes == 0);
     for (int single = 0; single <= 1; single++) {
         DdcPri p = { 0 };
-        p.nSamples = single ? 2221 : 1939;
+        p.nSamples = single ? 2144 : 1812;
         p.nCh = 2;
         p.nSpectrum = single ? 600 : 1200;
         p.ddcFs_Hz = 2e6f;
-        p.ddcT0_s = single ? -42.75e-6f : -62.75e-6f;
+        p.ddcT0_s = 0.25e-6f;
         p.pulseNumber = 0x87654321;
         p.prfNumber = 0x1234;
         p.az_deg = -90;
@@ -309,7 +310,7 @@ static void test_tvr(void)
         for (int i = 0; i < p.nSpectrum; i++) p.spectrum[i] = (int16_t)(-257 + i);
         uint32_t len[2] = { 0 };
         CHECK(ddc_make_vbdr(&p, data, len) == 2);
-        CHECK(len[0] == (single ? 8964u : 7836u) && len[1] == (single ? 1280u : 2480u));
+        CHECK(len[0] == (single ? 8656u : 7328u) && len[1] == (single ? 1280u : 2480u));
         CHECK(bytes == len[0] + len[1]);
         const unsigned char expected[80] = {
             0x21,0x43,0x65,0x87, 0,0,0,0, 1,0,0,0, 0,0,0,0,
@@ -370,6 +371,8 @@ static void test_tvr(void)
         p.prevPri_s = 0;                            /* startup */
         CHECK(ddc_make_vbdr(&p, data, len) == 2);
         p.ddcT0_s = 0;
+        CHECK(ddc_make_vbdr(&p, data, len) == 0);
+        p.ddcT0_s = single ? -42.75e-6f : -62.75e-6f;  /* legacy padded time origin */
         CHECK(ddc_make_vbdr(&p, data, len) == 0);
         free(data);
         ddc_free(&p);
@@ -555,12 +558,12 @@ static void test_tvr_log(const RadarConfig *cfg)
     Logger *log = logger_start("test_log_dir", "tvr", LOG_DDC, cfg, NULL, err, sizeof err);
     CHECK(log != NULL);
     if (!log) return;
-    int16_t iq[2 * 1939] = { -321, 407 }, spec[1200] = { -32768, 32767 };
+    int16_t iq[2 * 1812] = { -321, 407 }, spec[1200] = { -32768, 32767 };
     PriData d = {0};
     d.format = UDP_FORMAT_VBDR;
-    d.nSamples = 1939; d.nCh = 1; d.iq = iq;
+    d.nSamples = 1812; d.nCh = 1; d.iq = iq;
     d.nSpectrum = 1200; d.spectrum = spec;
-    d.ddcFs_Hz = 2e6f; d.ddcT0_s = -62.75e-6f;
+    d.ddcFs_Hz = 2e6f; d.ddcT0_s = 0.25e-6f;
     d.pulseNumber = 1; d.prevPrt_s = 1185e-6; d.codeIndex = 3; d.rfIndex = 28;
     d.prfNumber = 65535;
     logger_begin_pri(log, &d);
@@ -571,7 +574,8 @@ static void test_tvr_log(const RadarConfig *cfg)
     CHECK(stats.files == 1 && stats.errors == 0);
     DdcPri p = {0};
     CHECK(ddc_load("test_log_dir/tvr/ddc/ddc_0000001.mat", &p, err, sizeof err) == 0);
-    CHECK(p.nSamples == 1939 && p.nCh == 1 && p.iq && p.iq[0] == -321 && p.iq[1] == 407);
+    CHECK(p.nSamples == 1812 && p.nCh == 1 && p.iq && p.iq[0] == -321 && p.iq[1] == 407);
+    CHECK(p.ddcFs_Hz == 2e6f && p.ddcT0_s == 0.25e-6f);
     CHECK(p.nSpectrum == 1200 && p.spectrum[0] == -32768 && p.spectrum[1] == 32767);
     CHECK(p.codeIndex == 3 && p.rfIndex == 28 && fabs(p.prevPri_s - 1185e-6) < 1e-12);
     CHECK(p.prfNumber == 65535);

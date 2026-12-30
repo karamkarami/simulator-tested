@@ -22,7 +22,7 @@ if isVbdr
               v.mode, v.nDdc, v.ddcT0_s*1e6);
     end
     tx = [sys.wave.short.tTx_s sys.wave.long.tTx_s];
-    if any(abs(tx(sys.pulseOn) - (v.zeroDelayIdx - v.zeroDelayIdx(1))/sys.fsOut) > 1e-12)
+    if any(abs(tx(sys.pulseOn) - (v.zeroDelaySample - 1)/sys.fsOut) > 1e-12)
         error('TVR VBDR transmit times must match the zero-delay indices of mode %d.', v.mode);
     end
     if priMin < v.noiseEnd_s - 1e-12

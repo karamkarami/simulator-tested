@@ -1,8 +1,7 @@
 function ok = test_tvr_generation()
-%TEST_TVR_GENERATION  The TVR spectrum gate in the MATLAB and C generators.
-%   A single, stationary target's long-pulse echo arrives 1 us into the IF
-%   gate. At 120 MHz the first 120 samples must therefore be silent. The
-%   echo itself must be present in both generators, on the same IF carrier.
+%TEST_TVR_GENERATION  TVR IQ and spectrum timing in the MATLAB and C generators.
+%   One target's F2 echo ends exactly at the receive gate boundary.
+%   Another arrives 1 us into the IF gate, after 120 silent IF samples.
 root = fileparts(fileparts(mfilename('fullpath')));
 addpath(root, fullfile(root, 'src'));
 gen = fullfile(receiver_dir(), 'build', 'radar_generate_ddc');
@@ -34,18 +33,23 @@ for mode = 0:1
         c.wave.long.codeIndex = 3;
         c.wave.short.codeIndex = 3;
         delay = (1000 + 1 - 180)*1e-6;
+        edgeDelay = (905 - 180 - 58)*1e-6;
         nIF = 1200;
         code = 2;
     else
         delay = (1100 + 1)*1e-6;
+        edgeDelay = (1071 - 71)*1e-6;
         nIF = 600;
         code = 0;
     end
     R = c.const.c * delay / 2;
-    c.targets = make_target('late', 1e5, R, 0, c.ant.height_m, 0, 0);
+    c.targets = [make_target('late', 1e5, R, 0, c.ant.height_m, 0, 0), ...
+                 make_target('edge', 1e5, c.const.c * edgeDelay / 2, 0, c.ant.height_m, 0, 0)];
+    sys = setup_radar(c);
     generate_ddc_files(c, 0);
     name = 'ddc_0000001.mat';
     m = load(fullfile(c.io.ddcFolder, name));
+    check_last_echo(m, sys, edgeDelay);
     x = m.hdr.spectrum;
     assert(isa(x, 'int16') && isequal(size(x), [nIF 1]));
     assert(all(x(1:120) == 0) && any(x(121:123) ~= 0) && any(x(end-10:end) ~= 0));
@@ -64,6 +68,7 @@ for mode = 0:1
                                         '--no-raw --threads 1 --max-pulses 1 --quiet'], gen, cfg, targets, out));
         assert(status == 0, '%s', msg);
         b = load(fullfile(out, name));
+        check_last_echo(b, sys, edgeDelay);
         y = b.hdr.spectrum;
         assert(isa(y, 'int16') && isequal(size(y), size(x)));
         assert(b.hdr.rfIndex == 28 && b.hdr.codeIndex == code && b.hdr.prtIndex == 0);
@@ -71,7 +76,16 @@ for mode = 0:1
         % Quantisation at the ADC can move a sample by one LSB.
         assert(max(abs(double(y)-double(x))) <= 1);
     end
-    fprintf('  TVR mode %d, %d real IF samples, onset 1 us after gate start: PASS\n', mode, nIF);
+    fprintf('  TVR mode %d, last F2 range cell and %d IF samples with onset at +1 us: PASS\n', mode, nIF);
 end
 ok = true;
+end
+
+function check_last_echo(d, sys, edgeDelay)
+wv = sys.wave.long;
+assert(isequal(size(d.I), [sys.nDdc 1]) && isequal(size(d.Q), size(d.I)));
+assert(isequal(d.hdr.longDdcIdx, wv.rxIdx([1 end])));
+iq = complex(double(d.I), double(d.Q));
+[peak, k] = max(abs(matched_filter(ddc_segment(iq, wv).', wv)));
+assert(peak > 0 && k == wv.nRange && abs(wv.delay_s(k) - edgeDelay) <= 0.5/sys.fs + 1e-12);
 end

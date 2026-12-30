@@ -27,8 +27,8 @@ cfg.modes.name = 'lfm_mode';            % name of the mode (run summary, receive
 
 %% TVR single pulse, times from the PRI trigger in us
 % F2 TX [0,71), RX [76,1071). Spectrum [1100,1150), noise [1150,1175).
-% At 2 MHz, zero delay is sample 87 (one-based), centred at +0.25 us.
-% Only complete echoes in the 2221 transmitted samples can be processed.
+% Board index 87 is the first IQ sample. The first 2 MHz cell starts
+% at the trigger and is centred at 0.25 us.
 cfg.wave.short.enable       = false;
 cfg.wave.short.fc_Hz        = [];       % its carrier [Hz] ([] = cfg.fc)
 cfg.wave.short.type         = 'lfm';    % 'lfm' or 'phasecode' (code from cfg.files.phaseCode)
@@ -60,9 +60,9 @@ cfg.wave.long.rxEnd_s       = 1071e-6;
 cfg.rx.maxRange_m = 150e3;   % nominal instrumented range for the PPI
 % TVR record at 2 MHz. For other DDC rates use automatic length (manualDdc = false) and RDDC.
 cfg.rx.manualDdc = true;
-cfg.rx.nDdc      = 2221;
-cfg.rx.ddcT0_s   = -42.75e-6;
-cfg.rx.clipToRecord = true;  % limit receive windows to the transmitted samples
+cfg.rx.nDdc      = 2144;
+cfg.rx.ddcT0_s   = 0.25e-6;
+cfg.rx.clipToRecord = false;  % limit receive windows to the transmitted samples
 
 %% PRF: 'fixed' (pri_s), 'staggered' (PRIs of cfg.files.stagger, with their MTI weights) or
 % 'scan2scan' (one PRF per antenna scan from cfg.files.scan2scan, constant during the scan)

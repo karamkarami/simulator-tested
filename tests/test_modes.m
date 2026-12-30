@@ -102,7 +102,7 @@ c.modes.active = 0;  c = apply_radar_mode(c);
 ok = report('back to mode 0: both sub-pulses and the phase codes again', c.wave.short.enable && ...
             c.wave.long.enable && strcmp(c.wave.short.type, 'phasecode')) && ok;
 
-%% TVR diagrams and wire indices. Independent expectations, including the truncated F2 tail.
+%% TVR board labels, payload positions and full receive windows.
 for k = 0:1
     c = cfg;  c.modes.active = k;  c = apply_radar_mode(c);
     c.console.enable = false;  c.udp.format = 'vbdr';
@@ -110,22 +110,27 @@ for k = 0:1
     assert(s.pri == 1185e-6 && s.fsOut == 2e6 && s.chDbf == 1 && ~s.dbf.enabled);
     assert(s.vbdr.port == 7121 && s.vbdr.nPackets == 2);
     if k == 0
-        assert(isequal(s.pulseOn, [true true]) && s.nDdc == 1939);
+        assert(isequal(s.pulseOn, [true true]) && s.nDdc == 1812);
         assert(s.wave.short.tTx_s == 0 && s.wave.short.width_s == 13e-6);
         assert(s.wave.long.tTx_s == 180e-6 && s.wave.long.width_s == 58e-6);
         assert(isequal(s.rxWindow_s.short, [18e-6 76e-6]) && isequal(s.rxWindow_s.long, [243e-6 905e-6]));
-        assert(isequal(s.wave.short.rxIdx, 163:278) && isequal(s.wave.long.rxIdx, 613:1936));
+        assert(isequal(s.wave.short.rxIdx, 37:152) && isequal(s.wave.long.rxIdx, 487:1810));
         assert(s.vbdr.nSpectrum == 1200 && s.vbdr.spectrumStart_s == 1000e-6);
-        zero = [127 487];  tx = [0 180e-6];
+        labels = [127 487];  samples = [1 361];  tx = [0 180e-6];
+        f2Delays = [63e-6 667e-6];
     else
-        assert(isequal(s.pulseOn, [false true]) && s.nDdc == 2221 && isempty(s.wave.short.rxIdx));
+        assert(isequal(s.pulseOn, [false true]) && s.nDdc == 2144 && isempty(s.wave.short.rxIdx));
         assert(s.wave.long.tTx_s == 0 && s.wave.long.width_s == 71e-6);
-        assert(isequal(s.rxWindow_s.long, [76e-6 1071e-6]) && isequal(s.wave.long.rxIdx, 239:2221));
+        assert(isequal(s.rxWindow_s.long, [76e-6 1071e-6]) && isequal(s.wave.long.rxIdx, 153:2142));
         assert(s.vbdr.nSpectrum == 600 && s.vbdr.spectrumStart_s == 1100e-6);
-        zero = 87;  tx = 0;
+        labels = 87;  samples = 1;  tx = 0;
+        f2Delays = [76e-6 1000e-6];
     end
-    assert(isequal(s.vbdr.zeroDelayIdx, zero));
-    assert(all(abs(s.tDdc(zero).' - 0.5/s.fsOut - tx) <= 0.5/s.fs + 1e-12));
+    tol = 0.5/s.fs + 1e-12;  % FIR centre rounded to the ADC grid
+    assert(~c.rx.clipToRecord && abs(s.ddcT0_s - 0.25e-6) <= tol);
+    assert(isequal(s.vbdr.zeroDelayIdx, labels) && isequal(s.vbdr.zeroDelaySample, samples));
+    assert(all(abs(s.tDdc(samples).' - 0.5/s.fsOut - tx) <= tol));
+    assert(all(abs(s.wave.long.delay_s([1 end]) - f2Delays) <= tol));
     assert(abs(s.vbdr.spectrumEnd_s - s.vbdr.spectrumStart_s - 50e-6) < 1e-12);
     assert(abs(s.vbdr.noiseEnd_s - s.vbdr.spectrumEnd_s - 25e-6) < 1e-12);
 end

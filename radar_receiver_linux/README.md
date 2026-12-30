@@ -465,10 +465,10 @@ PRIs into a queue (`--queue`). The socket is therefore emptied also while a
 Doppler/CFAR update runs. With a live stream a PRI that finds the queue full
 is dropped and counted; a replay waits instead.
 
-At the default RDDC rate (48 channels, 1939 complex samples per channel
-and about 844 PRIs/s), the payload is about 314 MB/s (2.51 Gbit/s). It needs
-10 Gbit Ethernet, and the socket receive buffer should be large. The
-receiver asks for 32 MB; on Linux, allow it with
+The default RDDC stream carries 1812 complex samples per channel across
+48 channels at about 844 PRIs/s. This amounts to 294 MB/s (2.35 Gbit/s)
+before headers. Use 10 Gbit Ethernet and a large socket receive buffer.
+On Linux, allow the 32 MB requested by the receiver with
 `sysctl -w net.core.rmem_max=33554432`.
 
 **TVR VBDR** uses two UDP datagrams on port 7121 per PRI. Each
@@ -477,10 +477,22 @@ Channel 1, subchannel 0 contains int16 IQ pairs for element 1. Subchannel
 1 contains real int16 IF samples for spectroscopy. Both packets must
 refer to the same frame and mode. The receiver discards frames that
 conflict with its record length, carrier or phase code before logging
-or processing them. Mode 0 has 1939 IQ pairs and 1200 IF
-samples. Mode 1 has 2221 IQ pairs and 600 IF samples. Both have a
-1185 us PRI. See [TVR timing](../README.md#pri-timeline-and-range-coverage)
+or processing them. The default PRI is 1185 us.
+
+| Mode | IQ pairs (UDP payload bytes) | IF samples (UDP payload bytes) |
+|---|---|---|
+| 0, dual | 1812 (7328) | 1200 (2480) |
+| 1, single | 2144 (8656) | 600 (1280) |
+
+The sizes include the 80-byte VBDR header. IQ starts immediately after it
+with a nominal first sample centre of 0.25 us. Board labels 127 and 487
+in mode 0 correspond to IQ pairs 1 and 361. Label 87 in mode 1 corresponds
+to IQ pair 1. See [TVR timing](../README.md#pri-timeline-and-range-coverage)
 and the [wire format](../README.md#vbdr-stream) for details.
+
+These record timings are also the defaults for RDDC modes 0 and 1.
+Re-export older configurations and regenerate simulated DDC files when
+switching to the new defaults.
 
 For a loopback test, export a compatible configuration. Run the sender
 in a separate terminal. Set the same mode on both sides.
@@ -1028,9 +1040,9 @@ ways:
   updates run while they are in the beam.
   `--no-skip` switches this off.
 
-Without skipped updates the plots are exactly those of MATLAB. The stream of
-the default radar is 340 MB/s (2.7 Gbit/s). It needs 10 Gbit Ethernet and a
-receive buffer of at least 32 MB (see "Input: UDP packets").
+Without skipped updates the plots are exactly those of MATLAB. The default
+48-channel RDDC stream needs 10 Gbit Ethernet and a receive buffer of
+at least 32 MB (see "Input: UDP packets").
 
 ## Linux and real time
 
@@ -1043,8 +1055,8 @@ sudo apt install build-essential cmake qt6-base-dev zlib1g-dev
 
 (OpenMP comes with GCC; Qt 5 works too: `qtbase5-dev`.) In CLion open the
 `radar_receiver` folder and choose the Release profile. Allow the large UDP
-receive buffer (2.7 Gbit/s with 48 elements) and, for `--serial`, the serial
-port:
+receive buffer (2.35 Gbit/s of IQ data with 48 elements) and, for
+`--serial`, the serial port.
 
 ```sh
 echo 'net.core.rmem_max=33554432' | sudo tee /etc/sysctl.d/90-radar.conf

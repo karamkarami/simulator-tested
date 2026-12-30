@@ -441,14 +441,26 @@ the trigger. Receive intervals include their start and exclude their end.
 | 0, dual | 0–13 | 18–76 | 180–238 | 243–905 | 1000–1050 | 1050–1075 |
 | 1, single | off | off | 0–71 | 76–1071 | 1100–1150 | 1150–1175 |
 
-The 2 MHz DDC sample indices are one-based. Zero delay corresponds to
-indices 127 and 487 in mode 0 and 87 in mode 1. The filter reference is
-sampled at the centre of each 0.5 us cell. The first sample centres are
-therefore −62.75 and −42.75 us, rounded to the nearest 120 MHz ADC sample.
-Mode 0 uses samples 163–278 and 613–1936. In mode 1 the 2221 samples
-end at a nominal centre of 1067.25 us, before the 1071 us gate end.
-`cfg.rx.clipToRecord` lets the receiver use the intersection (239–2221).
-It tests only complete echoes, giving a final range of about 149.4 km.
+Both RDDC and VBDR use the same record by default in modes 0 and 1.
+At 2 MHz the first IQ pair represents the interval from 0 to 0.5 us.
+The nominal centre is 0.25 us, rounded to the nearest 120 MHz ADC sample.
+The record includes two samples for every microsecond from 0 through
+905 in mode 0 or 1071 in mode 1. All receive windows fit in full.
+
+| Mode | IQ pairs | Board labels at TX start | TX start in payload (1-based) | RX samples in payload (1-based, inclusive) |
+|---|---|---|---|---|
+| 0, dual | 1812 | 127, 487 | 1, 361 | F1 37–152, F2 487–1810 |
+| 1, single | 2144 | 87 | 1 | F2 153–2142 |
+
+The board applies an index bias. The IQ payload has no leading padding.
+To match the sample counts on page 3 of the TVR protocol, we interpret
+1939 and 2231 as exclusive end labels (`127 + 1812` and `87 + 2144`).
+For example, the second pulse starts at 180 us, or 360 samples after
+the first pulse. Its board label is 487 and its payload index is 361.
+
+When switching to these defaults, re-export older receiver configurations
+and regenerate simulated DDC files made with the previous record timing.
+The RDDC header and packet format are unchanged.
 For a 4 MHz RDDC experiment, set `cfg.rx.manualDdc = false` to size the
 record from the gates. The TVR wire format requires 2 MHz.
 
@@ -1330,11 +1342,12 @@ DDC rate and the receive interval (DDC samples) of each sub-pulse. The
 number of DDC samples and the receive intervals depend only on the record
 length (pulse timing, `cfg.rx.maxRange_m`), the DDC filters and the
 decimation, not on the CFAR method or the pulse compression filters, so a
-receiver set up with another CFAR method or filter accepts the stream. At 80 km instrumented range
-one PRI is about 9.5 MB of raw data (a full scan of 10 000 PRIs is about
-95 GB) and 342 kB of DDC output (3.4 GB per scan; twice that with the
-4 MHz DDC output). Use `cfg.sim.sectors_deg` or a smaller
-`cfg.rx.maxRange_m` for long runs.
+receiver set up with another CFAR method or filter accepts the stream.
+
+In mode 0 with 48 elements, one PRI contains about 10.5 MB of raw ADC
+samples and 348 kB of DDC output. At 6 rpm a full scan covers about
+8439 PRIs, or 88.6 GB of raw samples and 2.94 GB of DDC output before
+file headers. Use `cfg.sim.sectors_deg` to limit the recording size.
 
 The matched filter and Doppler files are written by `run_radar_sim`
 (`save_block_file.m`, `cfg.io.matFormat`); with 48 elements a Doppler file is
@@ -1426,16 +1439,16 @@ stats = replay_ddc_udp('output/ddc_pulses', 'host', '192.168.1.20', 'port', 5000
   `'speed'` replays faster or slower.
 * `stats.sent_s` (send time of every PRI) and `stats.late_s` (its delay)
   show whether the timing was kept; a summary is printed at the end.
-* Data rate: one PRI of the default radar is 342 kB, 2.7 Gbit/s at a 1 ms
-  PRI (localhost or 10 Gbit Ethernet). MATLAB needs tens of microseconds
-  per datagram, so use few datagrams per PRI: `'payloadBytes', 65400` gives 6
-  datagrams per PRI (the network stack fragments them; the C receiver accepts
-  datagrams up to 64 kB) instead of 245 with 1400 bytes.
+* The default RDDC stream carries 348 kB of IQ data per 1185 us PRI,
+  about 2.35 Gbit/s before headers. Use localhost or 10 Gbit Ethernet.
+  MATLAB needs tens of microseconds per datagram. Setting
+  `'payloadBytes', 65400` reduces the count from 249 to 6 datagrams per PRI
+  and requires IP fragmentation on standard Ethernet.
 
-For exact real-time timing use the C sender `radar_stream_send` of
-`radar_receiver_<os>/` (see its README). It reads the same folder (files saved
-with `-v6` or `-v7`; without zlib a built-in inflate reads `-v7`), sends the same datagrams, and
-keeps the PRI timing within microseconds at 2.7 Gbit/s:
+For real-time replay use the C sender `radar_stream_send` in
+`radar_receiver_<os>/` (see its README). It reads the same `-v6` or `-v7`
+files and sends the same datagrams. A built-in decompressor handles
+`-v7` files when zlib is unavailable.
 
 ```sh
 radar_receiver_<os>/build/radar_stream_send output/ddc_pulses --host 192.168.1.20 --port 50000
@@ -1448,8 +1461,8 @@ With `cfg.udp.enable = true`, the **DDC output** of every PRI (signed
 `cfg.udp.host:port`. Each datagram has a 64-byte little-endian header
 followed by int16 (I, Q) pairs, channel after channel. The default payload
 of 1400 bytes keeps each datagram within a standard 1500-byte Ethernet MTU.
-One PRI of the default radar is 48 x 1781 x 4 bytes = 342 kB in 245
-datagrams.
+The default mode 0 sends 48 × 1812 × 4 = 347,904 IQ bytes per PRI in
+249 RDDC datagrams.
 
 | Bytes | Type | Field |
 |---|---|---|
@@ -1564,8 +1577,12 @@ including queued frames during a mode change.
 
 | Mode | Channel 1, subchannel 0 (interleaved I,Q) | Channel 1, subchannel 1 (real IF) |
 |---|---|---|
-| 0 | 1939 complex samples, 7836 bytes total | 1200 samples, 2480 bytes total |
-| 1 | 2221 complex samples, 8964 bytes total | 600 samples, 1280 bytes total |
+| 0 | 1812 complex samples, 7328 bytes total | 1200 samples, 2480 bytes total |
+| 1 | 2144 complex samples, 8656 bytes total | 600 samples, 1280 bytes total |
+
+These sizes include the 80-byte header. The first IQ pair follows it
+immediately. See [TVR timing](#pri-timeline-and-range-coverage) for the
+mapping from board labels to payload indices.
 
 | Byte offset | Header content (uint16 except frame number) |
 |---|---|
@@ -1776,7 +1793,7 @@ budget.
 | `test_phase_code` | phase codes from the file, matched and mismatch filters: the default file with the code / mismatch pairs 1 ... 4 per sub-pulse (code agility, `availableCodes` = [1 2 3 4]), every pair on the target cell with lower sidelobes than its matched filter, cross-code rejection for both the original and the shorter TVR codes; a target through the whole chain lands on its range cell with both (2 and 4 MHz), the mismatch filter has lower sidelobes and less than 1.5 dB loss; a user filter at the DDC rate; 3x mismatch filters: the same DDC output and range cells as the matched filter, targets near the edges of both receive intervals on their cells with lower sidelobes; `run_radar_sim` with default and 3x mismatch filters gives the right plot; the C core test passes with both exported mismatch configurations |
 | `test_udp_stream` | the DDC output of a PRI sent over UDP to localhost is received bit-exact, with its header |
 | `test_vbdr` | TVR header bytes, both channels, mode changes, frame rollover, UDP loopback and recording replay |
-| `test_tvr_generation` | onset and frequency of the late echo at the real IF gate in both modes, with the C generator when built |
+| `test_tvr_generation` | last complete F2 echo in the final range cell, onset and frequency of a later echo at the IF gate in both modes, with the C generator when built |
 | `test_board` | RDDC and TVR register maps, TCP framing, replies and reconnection |
 | `test_ddc_replay` | a short run saves only the DDC files (no raw data); `replay_ddc_udp` sends them to localhost bit-exact, with the PRI timing (median delay below 10 % of the PRI); when built, the C sender `radar_stream_send` sends them (saved with `-v6` and `-v7`) bit-exact as well |
 | `test_generate_ddc` | `generate_ddc_files`: without noise its DDC files equal those of `run_radar_sim` bit by bit (2 and 4 MHz, header included); with noise a pulse gives the same file whatever other pulses are generated (order and number of workers do not matter) |

@@ -28,8 +28,8 @@ cfg.modes.name = 'medium_mode';         % name of the mode (run summary, receive
 %% TVR dual pulse, times from the PRI trigger in us
 % F1 TX [0,13), RX [18,76). F2 TX [180,238), RX [243,905).
 % Spectrum [1000,1050), noise [1050,1075). 6% duty cycle.
-% At 2 MHz, zero delay is at samples 127 and 487 (one-based). The
-% reference is evaluated at sample centres, 0.25 us into each cell.
+% Board indices 127 and 487 correspond to IQ samples 1 and 361.
+% The first 2 MHz cell starts at the trigger and is centred at 0.25 us.
 % Pulse compression: LFM with the Taylor-windowed matched filter; a phase
 % code (chips from cfg.files.phaseCode, default P4) with its matched filter
 % or with the mismatch filter of the same file (lower range sidelobes for a
@@ -83,8 +83,8 @@ cfg.wave.long.rxEnd_s       = 905e-6;
 cfg.rx.maxRange_m = 100.05e3;   % nominal instrumented range for the PPI
 % TVR record at 2 MHz. For other DDC rates use automatic length (manualDdc = false) and RDDC.
 cfg.rx.manualDdc = true;
-cfg.rx.nDdc      = 1939;
-cfg.rx.ddcT0_s   = -62.75e-6;
+cfg.rx.nDdc      = 1812;
+cfg.rx.ddcT0_s   = 0.25e-6;
 cfg.rx.clipToRecord = false;  % limit receive windows to the transmitted samples
 
 %% PRF: 'fixed' (pri_s), 'staggered' (PRIs of cfg.files.stagger, with their MTI weights) or

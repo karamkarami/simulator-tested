@@ -339,8 +339,7 @@ if sys.ddcRecord.manual
     for i = 1:2
         nm = {'short', 'long'};
         iv = rxIv.(nm{i});
-        % TVR single pulse has a nominal gate extending beyond the IQ record.
-        % The intersection below includes only samples present in that record.
+        % Only explicitly clipped windows may extend beyond a manual record.
         clip = isfield(cfg.rx, 'clipToRecord') && cfg.rx.clipToRecord;
         if sys.pulseOn(i) && rxSet.(nm{i})(2) && iv(2) > recEnd - halfSpan + 1e-12 && ~clip
             error(['cfg.wave.%s.rxEnd_s = %.2f us is after the last DDC sample of the manual record ', ...

@@ -632,7 +632,7 @@ static uint16_t vbdr_sample(uint32_t frame, int sub, int i)
 
 static uint32_t vbdr_packet(uint8_t *d, uint32_t frame, int single, int sub, uint16_t az, uint16_t prev)
 {
-    const int n = sub ? (single ? 600 : 1200) : (single ? 2221 : 1939);
+    const int n = sub ? (single ? 600 : 1200) : (single ? 2144 : 1812);
     const int words = sub ? n : 2 * n;
     const uint16_t bytes = (uint16_t)(80 + 2 * words);
     memset(d, 0, 80);
@@ -654,7 +654,7 @@ static uint32_t vbdr_packet(uint8_t *d, uint32_t frame, int single, int sub, uin
 
 static void check_vbdr_samples(const PriData *d, uint32_t frame, int single)
 {
-    const int iq = single ? 2221 : 1939, spectrum = single ? 600 : 1200;
+    const int iq = single ? 2144 : 1812, spectrum = single ? 600 : 1200;
     CHECK(d->nCh == 1 && d->format == UDP_FORMAT_VBDR && d->pulseNumber == frame);
     CHECK(d->nSamples == iq && d->nSpectrum == spectrum && d->iq && d->spectrum);
     CHECK(d->prfNumber == 123 && d->codeIndex == 3 && d->rfIndex == 50);
@@ -686,7 +686,7 @@ static void test_vbdr_network(int port)
         for (int j = 0; j < 2; j++) {
             const int sub = j ^ single;
             const uint32_t len = vbdr_packet(d, frame, single, sub, 0, k ? 1185 : 0);
-            CHECK(len == (sub ? (single ? 1280u : 2480u) : (single ? 8964u : 7836u)));
+            CHECK(len == (sub ? (single ? 1280u : 2480u) : (single ? 8656u : 7328u)));
             send_bytes(&tx, d, len);
         }
         CHECK(udp_input_next(in, &pri, 1000) == 1);
@@ -705,7 +705,7 @@ static void test_vbdr_network(int port)
 
 static void test_vbdr(void)
 {
-    uint8_t d[9000];
+    uint8_t d[80 + 4 * 2231];
     FILE *f = fopen(VBDR_FILE, "wb");
     CHECK(f != NULL);
     if (!f) return;
@@ -735,11 +735,22 @@ static void test_vbdr(void)
     }
     /* Malformed packets and an incomplete frame at EOF. */
     const int offsets[] = {8, 10, 12, 14, 22, 32, 34};
-    const uint16_t invalid[] = {2, 2, 1938, 7835, 0, 4, 51};
+    const uint16_t invalid[] = {2, 2, 1811, 7327, 0, 4, 51};
     for (int i = 0; i < 7; i++) {
         len = vbdr_packet(d, 15, 0, 0, 500, 1100);
         put16(d, offsets[i], invalid[i]);
         write_record(f, d, len);
+    }
+    /* Reject the old padded records and the biased end index even when
+     * the length field and the payload size agree with the sample count. */
+    const uint16_t padded[] = {1939, 2221, 2231};
+    for (size_t i = 0; i < sizeof padded / sizeof padded[0]; i++) {
+        len = vbdr_packet(d, 15, 0, 0, 500, 1100);
+        const uint16_t bytes = (uint16_t)(80 + 4 * padded[i]);
+        put16(d, 12, padded[i]);
+        put16(d, 14, bytes);
+        memset(d + len, 0, bytes - len);
+        write_record(f, d, bytes);
     }
     len = vbdr_packet(d, 15, 0, 0, 500, 1100);
     write_record(f, d, 79);
@@ -757,21 +768,21 @@ static void test_vbdr(void)
     udp_input_set_format(in, UDP_FORMAT_VBDR);
     RadarConfig cfg = {0};
     double seq[3] = { 1000e-6, 1100e-6, 1250e-6 };
-    cfg.fsOut_Hz = 2e6; cfg.ddcT0_s = -62.75e-6; cfg.staggered = 1; cfg.nStagger = 3; cfg.nPriSequence = 3;
+    cfg.fsOut_Hz = 2e6; cfg.ddcT0_s = 0.25e-6; cfg.staggered = 1; cfg.nStagger = 3; cfg.nPriSequence = 3;
     cfg.priSequence_s = seq; cfg.meanPri_s = (seq[0] + seq[1] + seq[2]) / 3;
-    cfg.pulse[PULSE_SHORT].enable = 1; cfg.pulse[PULSE_SHORT].rxFirst = 162; cfg.pulse[PULSE_SHORT].rxCount = 116;
-    cfg.pulse[PULSE_LONG].enable = 1; cfg.pulse[PULSE_LONG].rxFirst = 612; cfg.pulse[PULSE_LONG].rxCount = 1324;
+    cfg.pulse[PULSE_SHORT].enable = 1; cfg.pulse[PULSE_SHORT].rxFirst = 36; cfg.pulse[PULSE_SHORT].rxCount = 116;
+    cfg.pulse[PULSE_LONG].enable = 1; cfg.pulse[PULSE_LONG].rxFirst = 486; cfg.pulse[PULSE_LONG].rxCount = 1324;
     VbdrTiming vt = {0};
     PriData pri = {0};
     CHECK(udp_input_next(in, &pri, 0) == 1);
     check_vbdr_samples(&pri, 10, 0);
-    cfg.nDdc = 1939;
+    cfg.nDdc = 1812;
     cfg.pulse[PULSE_LONG].fc_Hz = 200e6;
     cfg.codeIndex[PULSE_SHORT] = 4;
     CHECK(vbdr_matches_config(&cfg, &pri));
-    cfg.nDdc = 2221;
+    cfg.nDdc = 2144;
     CHECK(!vbdr_matches_config(&cfg, &pri));          /* old mode in the queue */
-    cfg.nDdc = 1939;
+    cfg.nDdc = 1812;
     cfg.pulse[PULSE_LONG].fc_Hz = 178e6;
     CHECK(!vbdr_matches_config(&cfg, &pri));          /* old RF, same layout */
     cfg.pulse[PULSE_LONG].fc_Hz = 200e6;
@@ -782,8 +793,8 @@ static void test_vbdr(void)
     CHECK(fabs(pri.prevPrt_s - 1250e-6) < 1e-12 && pri.curPrt_s == 0);
     vbdr_complete_pri(&vt, &cfg, &pri);
     CHECK(pri.time_s == 0 && pri.scanNumber == 1 && pri.staggerIndex == 1 && pri.curPrt_s == seq[0]);
-    CHECK(pri.ddcFs_Hz == 2e6f && pri.ddcT0_s == -62.75e-6f);
-    CHECK(pri.shortIdx[0] == 163 && pri.shortIdx[1] == 278 && pri.longIdx[0] == 613 && pri.longIdx[1] == 1936);
+    CHECK(pri.ddcFs_Hz == 2e6f && pri.ddcT0_s == 0.25e-6f);
+    CHECK(pri.shortIdx[0] == 37 && pri.shortIdx[1] == 152 && pri.longIdx[0] == 487 && pri.longIdx[1] == 1810);
 
     CHECK(udp_input_next(in, &pri, 0) == 1);
     check_vbdr_samples(&pri, 12, 0);
@@ -800,7 +811,7 @@ static void test_vbdr(void)
     CHECK(udp_input_next(in, &pri, 0) == -1);
     UdpStats st;
     udp_input_stats(in, &st);
-    check_stats(&st, 23, 13, 3, 2);
+    check_stats(&st, 26, 16, 3, 2);
     udp_input_close(in);
     pri_data_free(&pri);
     remove(VBDR_FILE);

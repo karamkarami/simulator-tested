@@ -22,9 +22,9 @@ for mode = 0:1
         cfg.wave.short.fc_Hz = 178e6;
         cfg.wave.short.codeIndex = 4;
         cfg.wave.long.codeIndex = 4;
-        n = 1939; ns = 1200; code = 3; lens = [7836 2480];
+        n = 1812; ns = 1200; code = 3; lens = [7328 2480];
     else
-        n = 2221; ns = 600; code = 0; lens = [8964 1280];
+        n = 2144; ns = 600; code = 0; lens = [8656 1280];
     end
     sys = setup_radar(cfg);
     v = sys.vbdr;
@@ -203,7 +203,7 @@ end
 for preload = [inf 0]
     stats = replay_ddc_udp(folder, 'format', 'vbdr', 'port', port, 'board', false, ...
                            'verbose', false, 'preloadMB', preload);
-    assert(stats.nPri == 3 && stats.nDatagrams == 6 && stats.nBytes == 2*(7836+2480) + 8964+1280);
+    assert(stats.nPri == 3 && stats.nDatagrams == 6 && stats.nBytes == 2*(7328+2480) + 8656+1280);
     for k = 1:numel(modes)
         s = records{modes(k)+1};
         [h, a, b, c] = udp_receive_pulse(rx, 'vbdr');
@@ -225,6 +225,7 @@ end
 function check_frame(rx, s, code)
 [h, a, b, c] = udp_receive_pulse(rx, 'vbdr');
 assert(h.codeIndex == code && h.rfIndex == 28 && h.frameNumber == s.hdr.pulseNumber);
+assert(s.hdr.pri_s == 1185e-6 && abs(h.prevPri_s - 1185e-6) < 1e-12);
 assert(isequal(a, s.I) && isequal(b, s.Q) && isequal(c, s.hdr.spectrum));
 end
 

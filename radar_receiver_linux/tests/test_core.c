@@ -313,6 +313,17 @@ static void set_header_intervals(const RadarConfig *cfg, PriData *pri)
     }
 }
 
+/* A VBDR record contains one channel even with a multi-element antenna. */
+static void set_pri_layout(const RadarConfig *cfg, PriData *pri, int extraSamples)
+{
+    pri->format = cfg->udpFormat;
+    pri->nCh = cfg->udpFormat == UDP_FORMAT_VBDR ? 1 : cfg->nCh;
+    pri->nSamples = cfg->nDdc + extraSamples;
+    pri->ddcFs_Hz = (float)cfg->fsOut_Hz;
+    pri->ddcT0_s = (float)cfg->ddcT0_s;
+    set_header_intervals(cfg, pri);
+}
+
 static int test_pulse(const RadarConfig *cfg) { return cfg->pulse[PULSE_LONG].enable ? PULSE_LONG : PULSE_SHORT; }
 
 static int16_t sat16(double v)
@@ -384,14 +395,11 @@ static int test_end_to_end(const char *configPath, int mfDirect, double threshol
 
     PriData pri;
     memset(&pri, 0, sizeof pri);
-    pri.nCh = cfg.nCh;
-    const int nRec = cfg.nDdc + g_extraSamples;          /* DDC samples per record and channel */
-    pri.nSamples = nRec;
-    pri.ddcFs_Hz = (float)cfg.fsOut_Hz;
-    set_header_intervals(&cfg, &pri);
-    pri.iq = malloc(sizeof(int16_t) * 2 * (size_t)cfg.nCh * nRec);
-    double *steerRe = malloc(sizeof(double) * cfg.nCh), *steerIm = malloc(sizeof(double) * cfg.nCh);
-    for (int ch = 0; ch < cfg.nCh; ch++)                 /* matched to the beam weights (of the DBF elements) */
+    set_pri_layout(&cfg, &pri, g_extraSamples);
+    const int nRec = pri.nSamples;
+    pri.iq = malloc(sizeof(int16_t) * 2 * (size_t)pri.nCh * nRec);
+    double *steerRe = malloc(sizeof(double) * pri.nCh), *steerIm = malloc(sizeof(double) * pri.nCh);
+    for (int ch = 0; ch < pri.nCh; ch++)                 /* matched to the beam weights (of the DBF elements) */
         beam_steer(&cfg, beam, ch, &steerRe[ch], &steerIm[ch]);
 
     Processor *proc = processor_create(&cfg, 0);
@@ -412,14 +420,14 @@ static int test_end_to_end(const char *configPath, int mfDirect, double threshol
         pri.az_deg = (float)fmod(k * cfg.rate_dps * pri_s, 360.0);
         pri.time_s = k * pri_s;
         pri.staggerIndex = (uint16_t)(cfg.staggered ? k % cfg.nStagger + 1 : 1);
-        for (int ch = 0; ch < cfg.nCh; ch++)            /* (the same noise with and without extra samples) */
+        for (int ch = 0; ch < pri.nCh; ch++)            /* (the same noise with and without extra samples) */
             for (int n = 0; n < 2 * cfg.nDdc; n++) pri.iq[2 * (size_t)ch * nRec + n] = sat16(16.0 * gauss());
-        for (int ch = 0; ch < cfg.nCh; ch++)
+        for (int ch = 0; ch < pri.nCh; ch++)
             for (int n = 2 * cfg.nDdc; n < 2 * nRec; n++) pri.iq[2 * (size_t)ch * nRec + n] = (int16_t)(n % 2 ? -30000 : 30000);
         if (k < nWith) {
             const double ph = -4 * PI * vrEcho * pri.time_s / pc->lambda_m;   /* baseband phase -4*pi*R/lambda */
             const int first = pc->ddcFirst + r0 + pc->mfShift;
-            for (int ch = 0; ch < cfg.nCh; ch++) {
+            for (int ch = 0; ch < pri.nCh; ch++) {
                 const double cr = amp * (steerRe[ch] * cos(ph) - steerIm[ch] * sin(ph));
                 const double ci = amp * (steerRe[ch] * sin(ph) + steerIm[ch] * cos(ph));
                 for (int m = 0; m < nEcho; m++) {
@@ -448,6 +456,16 @@ static int test_end_to_end(const char *configPath, int mfDirect, double threshol
     processor_flush(proc, &cb);
     ProcessorTiming tm;
     processor_timing(proc, &tm);
+    if (g_extraSamples && pri.format == UDP_FORMAT_VBDR) {
+        CHECK(tm.rejected == (uint64_t)nPulses && tm.pris == 0 && sink.plots.n == 0,
+              "oversized VBDR records: %llu of %d rejected", (unsigned long long)tm.rejected, nPulses);
+        processor_destroy(proc);
+        free(steerRe);
+        free(steerIm);
+        free(pri.iq);
+        radar_config_free(&cfg);
+        return 0;  /* no plot to compare */
+    }
     CHECK(tm.rejected == 0 && tm.pris == (uint64_t)nPulses, "%llu PRIs rejected", (unsigned long long)tm.rejected);
     printf("per PRI [ms]: DBF %.2f, MF %.2f, MTI %.2f, Doppler %.2f, CFAR %.2f, peak interpolation %.3f, "
            "extraction %.2f, total %.2f\n", tm.dbf_ms / tm.pris, tm.mf_ms / tm.pris, tm.mti_ms / tm.pris,
@@ -551,11 +569,8 @@ static void test_mti_range(const char *configPath)
     pulseNorm = pulseNorm > 0.0 ? sqrt(pulseNorm) : 1.0;
     PriData pri;
     memset(&pri, 0, sizeof pri);
-    pri.nCh = cfg.nCh;
-    pri.nSamples = cfg.nDdc;
-    pri.ddcFs_Hz = (float)cfg.fsOut_Hz;
-    set_header_intervals(&cfg, &pri);
-    pri.iq = malloc(sizeof(int16_t) * 2 * (size_t)cfg.nCh * cfg.nDdc);
+    set_pri_layout(&cfg, &pri, 0);
+    pri.iq = malloc(sizeof(int16_t) * 2 * (size_t)pri.nCh * cfg.nDdc);
     Processor *proc = processor_create(&cfg, 0);
     RdMap map;
     memset(&map, 0, sizeof map);
@@ -571,10 +586,10 @@ static void test_mti_range(const char *configPath)
         pri.az_deg = 0.0f;                                /* no scan modulation: a stationary echo */
         pri.time_s = k * 1e-3;
         pri.staggerIndex = 1;
-        for (size_t i = 0; i < 2 * (size_t)cfg.nCh * cfg.nDdc; i++) pri.iq[i] = sat16(16.0 * gauss());
+        for (size_t i = 0; i < 2 * (size_t)pri.nCh * cfg.nDdc; i++) pri.iq[i] = sat16(16.0 * gauss());
         for (int e = 0; e < 2; e++) {
             const int first = pc->ddcFirst + (e ? r2 : r1) + pc->mfShift;
-            for (int ch = 0; ch < cfg.nCh; ch++) {
+            for (int ch = 0; ch < pri.nCh; ch++) {
                 double sr0, si0;
                 beam_steer(&cfg, beam, ch, &sr0, &si0);
                 for (int m = 0; m < nEcho; m++) {
@@ -965,7 +980,7 @@ int main(int argc, char **argv)
                   a.snr_dB, b.snr_dB, a.power / b.power);
         }
         /* records longer than the configuration (DDC output of the whole PRI, junk after the last
-         * receive window): the same plot */
+         * receive window): the same plot for RDDC, rejected for fixed-length VBDR */
         {
             Detection e;
             g_extraSamples = 500;
@@ -973,7 +988,6 @@ int main(int argc, char **argv)
                 CHECK(e.rIdx == a.rIdx && e.dIdx == a.dIdx && e.beam == a.beam && e.hits == a.hits && e.power == a.power,
                       "a record with 500 more DDC samples changes the plot");
             g_extraSamples = 0;
-            printf("records with 500 DDC samples more than the configuration: the same plot\n");
         }
         /* the same target with the CFAR threshold raised far above its peak (run-time change) */
         test_end_to_end(argv[1], 0, 45.0, &a, SNR_NOISE_MEDIAN, amp);
